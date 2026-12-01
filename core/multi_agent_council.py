@@ -1,6 +1,8 @@
 import os
+import re
 import json
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, List, Any, Optional, Callable
 import requests
 
@@ -342,18 +344,25 @@ class MultiAgentCouncil:
     (Dialéctico Clásico, Cisne Negro, Futuros Bifurcados, Sabios por Dominio, Tribunal, Votación a Ciegas, etc.),
     con streaming en tiempo real, intervenciones en vivo del usuario y optimización para CPU.
     """
-    def __init__(self, base_url: str = "http://localhost:11434", vault: Optional[MemoryVault] = None):
+    def __init__(self, base_url: str = "http://localhost:11434", vault: Optional[MemoryVault] = None, local_only_mode: bool = False):
         self.base_url = base_url.rstrip("/")
         self.vault = vault or MemoryVault()
         self.reasoning_engine = FenixReasoningEngine()
         self.turbo_mode = False
+        self.local_only_mode = bool(local_only_mode)
+        self._http = requests.Session()
         self.last_debate_results: Dict[str, Any] = {}
 
     def set_turbo_mode(self, enabled: bool) -> bool:
         self.turbo_mode = bool(enabled)
         return self.turbo_mode
 
-    def get_role_system_prompt(self, role: str, mode: str = "clasico") -> str:
+    def set_local_only_mode(self, enabled: bool) -> bool:
+        """Si está activo, impide llamadas Cloud en la Mesa Redonda y redirige a Ollama local."""
+        self.local_only_mode = bool(enabled)
+        return self.local_only_mode
+
+    def get_role_system_prompt(self, role: str, mode: str = "clasico", topic: Optional[str] = None) -> str:
         user_name = self.vault.get_user_name()
         grammar = self.vault.get_grammar_pronouns()
         salutation = self.vault.get_salutation()
@@ -501,9 +510,9 @@ class MultiAgentCouncil:
                 f"parámetros, cláusulas y datos que deben ser debatidos en la Mesa Redonda."
             )
         elif role == "director":
-            return self.reasoning_engine.build_director_system_prompt(user_name=user_name, grammar=grammar)
+            return self.reasoning_engine.build_director_system_prompt(user_name=user_name, grammar=grammar, topic=topic)
         else:
-            return self.reasoning_engine.build_director_system_prompt(user_name=user_name, grammar=grammar)
+            return self.reasoning_engine.build_director_system_prompt(user_name=user_name, grammar=grammar, topic=topic)
 
     def run_debate(
         self,
@@ -719,12 +728,55 @@ class MultiAgentCouncil:
                         f"3. Presenta tu versión v{current_round}.0 optimizada para {user_name}."
                     )
 
+            # ==================================================
+            # EJECUCIÓN PARALELA REAL (Modos Independientes: bifurcado / consenso_ciego)
+            # ==================================================
+            is_independent_mode = mode_key in ("bifurcado", "consenso_ciego")
+            parallel_future = None
+            parallel_executor = None
+            parallel_phase_2 = ""
+
+            if is_independent_mode:
+                if mode_key == "bifurcado":
+                    parallel_phase_2 = f"Ronda {current_round}: Proyección Sendero B (3-6 Meses) [Paralelo ⚡]"
+                    parallel_prompt_2 = (
+                        f"Consulta planteada por {user_name}:\n«{topic}»\n"
+                        f"{file_prompt_block}{interv_text}\n"
+                        f"Simula con rigor fáctico el SENDERO B (la alternativa contraria o prudente) para este dilema. Detalla:\n"
+                        f"1. Acciones concretas de arranque y primeros 30 días.\n"
+                        f"2. Escenario real a 3 meses: avances visibles y desgaste acumulado.\n"
+                        f"3. Escenario real a 6 meses: sostenibilidad, costos y retorno tangible.\n"
+                        f"Sé conciso y crudo, sin adornos."
+                    )
+                else:  # consenso_ciego
+                    parallel_phase_2 = f"Ronda {current_round}: Evaluación Independiente Beta [Paralelo ⚡]"
+                    parallel_prompt_2 = (
+                        f"Consulta de {user_name}:\n«{topic}»\n"
+                        f"{file_prompt_block}{interv_text}\n"
+                        f"Realiza tu evaluación 100% independiente y autónoma (sin ver a Alpha):\n"
+                        f"1. Calificación de viabilidad del 1 al 10 con justificación.\n"
+                        f"2. Tres fortalezas o factores a favor.\n"
+                        f"3. Tres riesgos críticos o trampas ocultas.\n"
+                        f"4. Dictamen ejecutivo en un párrafo."
+                    )
+
+                parallel_executor = ThreadPoolExecutor(max_workers=1)
+                parallel_future = parallel_executor.submit(
+                    self._call_ollama,
+                    role_2_model,
+                    self.get_role_system_prompt(role_2_id, mode_key, topic=topic),
+                    parallel_prompt_2,
+                    None,
+                    is_cancelled
+                )
+                results["parallel_executed"] = True
+
             if on_turn_start:
                 on_turn_start(role_1_id, role_1_model, current_round, phase_title)
 
             reply_1 = self._call_ollama(
                 model=role_1_model,
-                system_prompt=self.get_role_system_prompt(role_1_id, mode_key),
+                system_prompt=self.get_role_system_prompt(role_1_id, mode_key, topic=topic),
                 prompt=turn_prompt_1,
                 on_token=lambda ch: on_turn_token(role_1_id, role_1_model, ch) if on_turn_token else None,
                 is_cancelled=is_cancelled
@@ -745,11 +797,39 @@ class MultiAgentCouncil:
                 on_turn_finished(role_1_id, role_1_model, reply_1, current_round, phase_title)
 
             if is_cancelled and is_cancelled():
+                if parallel_executor:
+                    parallel_executor.shutdown(wait=False)
                 return results
 
             # ==================================================
             # TURNO B: SEGUNDO AGENTE ESPECIALIZADO (ROLE 2)
             # ==================================================
+            if parallel_future is not None:
+                phase_title = parallel_phase_2
+                if on_turn_start:
+                    on_turn_start(role_2_id, role_2_model, current_round, phase_title)
+                try:
+                    reply_2 = parallel_future.result()
+                finally:
+                    if parallel_executor:
+                        parallel_executor.shutdown(wait=False)
+                if on_turn_token and reply_2:
+                    on_turn_token(role_2_id, role_2_model, reply_2)
+                last_role_2_reply = reply_2
+                if current_round == 1:
+                    results["critico_evaluation"] = reply_2
+                results["turns"].append({
+                    "role": role_2_id,
+                    "model": role_2_model,
+                    "title": role_2_cfg["title"],
+                    "round": current_round,
+                    "phase": phase_title,
+                    "content": reply_2
+                })
+                if on_turn_finished:
+                    on_turn_finished(role_2_id, role_2_model, reply_2, current_round, phase_title)
+                continue
+
             interv_text = check_and_apply_intervention()
 
             if mode_key == "bifurcado":
@@ -926,7 +1006,7 @@ class MultiAgentCouncil:
 
         director_reply = self._call_ollama(
             model=director_model,
-            system_prompt=self.get_role_system_prompt("director", mode_key),
+            system_prompt=self.get_role_system_prompt("director", mode_key, topic=topic),
             prompt=director_prompt,
             on_token=lambda ch: on_turn_token("director", director_model, ch) if on_turn_token else None,
             is_cancelled=is_cancelled
@@ -957,7 +1037,7 @@ class MultiAgentCouncil:
             "endpoint": "https://api.groq.com/openai/v1/chat/completions",
             "env_key": "GROQ_API_KEY",
             "cfg_key": "groq_api_key",
-            "default_model": "llama-3.3-70b-versatile"
+            "default_model": "openai/gpt-oss-120b"
         },
         "openrouter": {
             "endpoint": "https://openrouter.ai/api/v1/chat/completions",
@@ -967,13 +1047,24 @@ class MultiAgentCouncil:
         }
     }
 
+    # Alias cortos explícitos que SÍ representan modelos Cloud (nunca tags locales de Ollama como deepseek-r1:8b)
+    _CLOUD_SHORT_ALIASES = {
+        "groq", "groq-llama-3.3-70b", "openrouter", "openrouter-mistral",
+        "deepseek-v3", "deepseek-chat", "deepseek-reasoner"
+    }
+
     def _is_cloud_model(self, model: str) -> bool:
-        m = (model or "").lower()
-        return (
-            m.startswith("api:") or
-            m.startswith("cloud:") or
-            any(k in m for k in ["deepseek", "groq", "openrouter"])
-        )
+        """
+        Determina si el modelo debe ejecutarse en API Cloud externa.
+        Corrige el bug anterior: modelos locales de Ollama como 'deepseek-r1:8b' o
+        'deepseek-coder:6.7b' retornan False y corren 100% en local.
+        """
+        m = (model or "").strip().lower()
+        if not m:
+            return False
+        if m.startswith("api:") or m.startswith("cloud:"):
+            return True
+        return m in self._CLOUD_SHORT_ALIASES
 
     def _get_cloud_api_key(self, provider: str) -> Optional[str]:
         info = self.CLOUD_PROVIDERS.get(provider, {})
@@ -984,14 +1075,17 @@ class MultiAgentCouncil:
         if key:
             return key.strip()
 
-        config_path = "config.json"
-        if os.path.exists(config_path):
-            try:
-                with open(config_path, "r", encoding="utf-8") as f:
-                    cfg = json.load(f)
-                    return cfg.get(cfg_k) or cfg.get("cloud_api_keys", {}).get(provider)
-            except Exception:
-                pass
+        # Priorizar f3nix_secrets.json (almacenamiento seguro de claves locales)
+        for secret_file in ["f3nix_secrets.json", "config.json"]:
+            if os.path.exists(secret_file):
+                try:
+                    with open(secret_file, "r", encoding="utf-8") as f:
+                        cfg = json.load(f)
+                        val = cfg.get(cfg_k) or cfg.get("cloud_api_keys", {}).get(provider)
+                        if val and str(val).strip():
+                            return str(val).strip()
+                except Exception:
+                    pass
         return None
 
     def _call_cloud_api(
@@ -1002,7 +1096,7 @@ class MultiAgentCouncil:
         on_token: Optional[Callable[[str], None]] = None,
         is_cancelled: Optional[Callable[[], bool]] = None
     ) -> str:
-        """Llama a proveedores externos en la nube (DeepSeek, Groq, OpenRouter) compatibles con OpenAI Chat API."""
+        """Llama a proveedores externos en la nube (Groq LPU, DeepSeek, OpenRouter) con streaming keep-alive."""
         clean_model = model.replace("api:", "").replace("cloud:", "").strip()
         provider = "deepseek"
         if "groq" in clean_model.lower():
@@ -1027,12 +1121,16 @@ class MultiAgentCouncil:
             else:
                 target_model = clean_model
 
+        # Migración automática de modelos Groq deprecados a la generación activa ultra-rápida
+        if provider == "groq" and target_model in ["llama-3.3-70b-versatile", "llama-3.1-8b-instant", "llama3-8b-8192"]:
+            target_model = provider_info["default_model"]
+
         if not api_key:
             cfg_name = provider_info["cfg_key"]
             env_name = provider_info["env_key"]
             return (
                 f"[Aviso F3NIX - Invitado {provider.upper()}]: "
-                f"Para activar este cerebro externo ({target_model}), ingresa tu clave en 'config.json' "
+                f"Para activar este cerebro externo ({target_model}), ingresa tu clave en 'f3nix_secrets.json' o 'config.json' "
                 f"(\"{cfg_name}\": \"tu_clave\") o como variable de entorno '{env_name}'."
             )
 
@@ -1041,43 +1139,61 @@ class MultiAgentCouncil:
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json"
         }
-        payload = {
-            "model": target_model,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": prompt}
-            ],
-            "stream": True,
-            "temperature": 0.5 if getattr(self, "turbo_mode", False) else 0.7
-        }
+        is_turbo = getattr(self, "turbo_mode", False)
+        candidate_models = [target_model]
+        if provider == "groq":
+            for alt in ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b"]:
+                if alt not in candidate_models:
+                    candidate_models.append(alt)
 
         full_content = []
+        last_error = ""
         try:
-            with requests.post(endpoint, json=payload, headers=headers, stream=True, timeout=120) as r:
-                if r.status_code != 200:
-                    return f"[Error {r.status_code} de {provider.upper()}]: {r.text[:300]}"
+            for cand_model in candidate_models:
+                payload: Dict[str, Any] = {
+                    "model": cand_model,
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": prompt}
+                    ],
+                    "stream": True,
+                    "max_tokens": 750 if is_turbo else 1150,
+                    "temperature": 0.5 if is_turbo else 0.7
+                }
+                if "gpt-oss" in cand_model.lower():
+                    payload["reasoning_effort"] = "low" if is_turbo else "medium"
 
-                for line in r.iter_lines():
-                    if is_cancelled and is_cancelled():
-                        return "".join(full_content) + "\n[Debate cancelado por el usuario]"
-                    if not line:
+                with self._http.post(endpoint, json=payload, headers=headers, stream=True, timeout=120) as r:
+                    if r.status_code == 429 and provider == "groq":
+                        logger.warning(f"Council Groq HTTP 429 en {cand_model}; rotando al siguiente modelo Groq...")
+                        last_error = f"[Error 429 de GROQ en {cand_model}]"
                         continue
-                    try:
-                        line_str = line.decode("utf-8")
-                        if line_str.startswith("data: "):
-                            chunk_raw = line_str[6:].strip()
-                            if chunk_raw == "[DONE]":
-                                break
-                            data = json.loads(chunk_raw)
-                            delta = data.get("choices", [{}])[0].get("delta", {})
-                            chunk = delta.get("content", "")
-                            if chunk:
-                                full_content.append(chunk)
-                                if on_token:
-                                    on_token(chunk)
-                    except Exception:
-                        pass
-            return "".join(full_content).strip()
+                    if r.status_code != 200:
+                        return f"[Error {r.status_code} de {provider.upper()}]: {r.text[:300]}"
+
+                    for line in r.iter_lines():
+                        if is_cancelled and is_cancelled():
+                            return "".join(full_content) + "\n[Debate cancelado por el usuario]"
+                        if not line:
+                            continue
+                        try:
+                            line_str = line.decode("utf-8", errors="ignore")
+                            if line_str.startswith("data: "):
+                                chunk_raw = line_str[6:].strip()
+                                if chunk_raw == "[DONE]":
+                                    break
+                                data = json.loads(chunk_raw)
+                                delta = data.get("choices", [{}])[0].get("delta", {})
+                                chunk = delta.get("content", "")
+                                if chunk:
+                                    full_content.append(chunk)
+                                    if on_token:
+                                        on_token(chunk)
+                        except Exception:
+                            pass
+                    joined = "".join(full_content).strip()
+                    return re.sub(r'<think>[\s\S]*?</think>', '', joined).strip()
+            return last_error or f"[Error de cupo temporal en {provider.upper()}]"
         except requests.exceptions.Timeout:
             return f"[Tiempo de espera]: La API de {provider.upper()} tardó demasiado en responder."
         except requests.exceptions.ConnectionError:
@@ -1094,9 +1210,13 @@ class MultiAgentCouncil:
         on_token: Optional[Callable[[str], None]] = None,
         is_cancelled: Optional[Callable[[], bool]] = None
     ) -> str:
-        """Llama a la API de chat de Ollama (o a APIs en la nube para invitados externos) con streaming en tiempo real."""
+        """Llama a la API de chat de Ollama (o a APIs en la nube si no está activo el modo Solo Local)."""
         if self._is_cloud_model(model):
-            return self._call_cloud_api(model, system_prompt, prompt, on_token, is_cancelled)
+            if getattr(self, "local_only_mode", False):
+                logger.info(f"Modo Solo Local activo: redirigiendo '{model}' a Ollama local ('llama3.2:3b').")
+                model = "llama3.2:3b"
+            else:
+                return self._call_cloud_api(model, system_prompt, prompt, on_token, is_cancelled)
 
         options = {
             "temperature": 0.5 if getattr(self, "turbo_mode", False) else 0.7,
@@ -1111,11 +1231,12 @@ class MultiAgentCouncil:
                 {"role": "user", "content": prompt}
             ],
             "stream": True,
+            "keep_alive": "60m",
             "options": options
         }
         full_content = []
         try:
-            with requests.post(
+            with self._http.post(
                 f"{self.base_url}/api/chat",
                 json=payload,
                 stream=True,

@@ -151,6 +151,7 @@ class F3nixStudio(QMainWindow):
     open_model_store_requested = pyqtSignal()
     open_doctor_requested = pyqtSignal()
     turbo_mode_changed = pyqtSignal(bool)
+    local_only_mode_changed = pyqtSignal(bool)
     activity_logged = pyqtSignal(str, str, str) # category, action, details
     window_closed = pyqtSignal()
 
@@ -442,6 +443,34 @@ class F3nixStudio(QMainWindow):
         self.btn_turbo_toggle.toggled.connect(self._on_turbo_toggle_clicked)
         header_layout.addWidget(self.btn_turbo_toggle)
 
+        # Botón conmutador Privacidad: ⚡ Híbrido Groq (sub-segundo) vs 🔒 Solo Local (100% Ollama)
+        self.btn_privacy_toggle = QPushButton("⚡ Híbrido Groq")
+        self.btn_privacy_toggle.setCheckable(True)
+        self.btn_privacy_toggle.setChecked(False)
+        self.btn_privacy_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_privacy_toggle.setToolTip(
+            "Alternar motor:\n"
+            "• ⚡ Híbrido Groq: Velocidad sub-segundo (GPT-OSS 120B / Qwen 27B / 20B) con fallback automático a Ollama\n"
+            "• 🔒 Solo Local: 100% privado y offline en Ollama (cero llamadas Cloud)"
+        )
+        self.btn_privacy_toggle.setStyleSheet("""
+            QPushButton {
+                background-color: #10253A;
+                color: #00E5FF;
+                border: 1px solid #00B8D4;
+                border-radius: 4px;
+                padding: 4px 10px;
+                font-size: 11px;
+                font-weight: bold;
+            }
+            QPushButton:hover {
+                background-color: #00E5FF;
+                color: #0B0F17;
+            }
+        """)
+        self.btn_privacy_toggle.toggled.connect(self._on_privacy_toggle_clicked)
+        header_layout.addWidget(self.btn_privacy_toggle)
+
         # Selector de voz
         voice_lbl = QLabel("🔊 Voz:")
         voice_lbl.setStyleSheet("color: #8C99B2; font-weight: bold;")
@@ -578,6 +607,75 @@ class F3nixStudio(QMainWindow):
             """)
         self.turbo_mode_changed.emit(checked)
         self.log_activity("Sistema", "Modo Turbo", "Activado (5-10s)" if checked else "Desactivado (Reflexión)")
+
+    def _on_privacy_toggle_clicked(self, local_only: bool):
+        self.set_local_only_ui_state(local_only, emit_signal=True)
+
+    def set_local_only_ui_state(self, local_only: bool, emit_signal: bool = False):
+        """Actualiza visualmente el switch Híbrido Groq vs Solo Local."""
+        if hasattr(self, "btn_privacy_toggle"):
+            self.btn_privacy_toggle.blockSignals(True)
+            self.btn_privacy_toggle.setChecked(bool(local_only))
+            if local_only:
+                self.btn_privacy_toggle.setText("🔒 Solo Local")
+                self.btn_privacy_toggle.setStyleSheet("""
+                    QPushButton {
+                        background-color: #2A1C10;
+                        color: #FFB703;
+                        border: 1px solid #CC8F00;
+                        border-radius: 4px;
+                        padding: 4px 10px;
+                        font-size: 11px;
+                        font-weight: bold;
+                    }
+                    QPushButton:hover {
+                        background-color: #FFB703;
+                        color: #0B0F17;
+                    }
+                """)
+            else:
+                self.btn_privacy_toggle.setText("⚡ Híbrido Groq")
+                self.btn_privacy_toggle.setStyleSheet("""
+                    QPushButton {
+                        background-color: #10253A;
+                        color: #00E5FF;
+                        border: 1px solid #00B8D4;
+                        border-radius: 4px;
+                        padding: 4px 10px;
+                        font-size: 11px;
+                        font-weight: bold;
+                    }
+                    QPushButton:hover {
+                        background-color: #00E5FF;
+                        color: #0B0F17;
+                    }
+                """)
+            self.btn_privacy_toggle.blockSignals(False)
+        if emit_signal:
+            self.local_only_mode_changed.emit(bool(local_only))
+            self.log_activity(
+                "Privacidad",
+                "Solo Local (Ollama)" if local_only else "Híbrido Groq (Sub-segundo)",
+                "Motor de inferencia conmutado"
+            )
+
+    def _equip_groq_council_preset(self):
+        """Equipa los 3 roles de la Mesa Redonda con Groq LPU (debate completo en ~6s)."""
+        mapping = [
+            (getattr(self, "combo_estratega", None), "api:groq:qwen/qwen3.8-27b"),
+            (getattr(self, "combo_critico", None), "api:groq:openai/gpt-oss-120b"),
+            (getattr(self, "combo_director", None), "api:groq:openai/gpt-oss-120b"),
+        ]
+        for combo, m_val in mapping:
+            if combo is None:
+                continue
+            idx = combo.findText(m_val)
+            if idx < 0:
+                combo.addItem(m_val)
+                idx = combo.findText(m_val)
+            combo.setCurrentIndex(idx)
+        self._update_role_chips_text()
+        self.log_activity("Mesa Redonda", "Preset Groq Ultra-Rápido (6s)", "Qwen 27B + GPT-OSS 120B equipados")
 
     def _send_chat_message(self):
         text = self.chat_input.toPlainText().strip()
@@ -2002,12 +2100,18 @@ class F3nixStudio(QMainWindow):
 
         # Sección de Invitados Cloud (API)
         menu.addSeparator()
-        cloud_header = menu.addAction("─── 🌐 Invitados Cloud (API) ───")
+        preset_act = menu.addAction("⚡ Equipar toda la Mesa con Groq LPU (Debate en ~6s)")
+        preset_act.triggered.connect(self._equip_groq_council_preset)
+
+        menu.addSeparator()
+        cloud_header = menu.addAction("─── 🌐 Invitados Cloud Ultra-Rápidos (API) ───")
         cloud_header.setEnabled(False)
         cloud_guests = [
-            ("DeepSeek-V3", "api:deepseek-chat"),
-            ("DeepSeek-R1 (Razonador)", "api:deepseek-reasoner"),
-            ("Groq Llama-3.3 70B", "api:groq:llama-3.3-70b-versatile"),
+            ("Groq GPT-OSS 120B (Razonamiento Supremo ⚡)", "api:groq:openai/gpt-oss-120b"),
+            ("Groq Qwen 3.8 27B (Código y Español ⚡)", "api:groq:qwen/qwen3.8-27b"),
+            ("Groq GPT-OSS 20B (Instantáneo ⚡)", "api:groq:openai/gpt-oss-20b"),
+            ("DeepSeek-V3 (Cloud)", "api:deepseek-chat"),
+            ("DeepSeek-R1 (Cloud)", "api:deepseek-reasoner"),
             ("OpenRouter Mistral Large", "api:openrouter:mistralai/mistral-large-2407")
         ]
         for label, model_id in cloud_guests:
@@ -3749,19 +3853,40 @@ class F3nixStudio(QMainWindow):
             self.voice_combo.setCurrentIndex(v_idx)
         self.voice_combo.blockSignals(False)
 
-        # Sincronizar selectores de la Mesa Redonda Multi-IA
-        combos = [self.combo_estratega, self.combo_critico, self.combo_director]
-        for combo in combos:
+        # Sincronizar selectores de la Mesa Redonda Multi-IA (incluyendo Groq LPU y preservando selección)
+        groq_council_models = [
+            "api:groq:openai/gpt-oss-120b",
+            "api:groq:qwen/qwen3.8-27b",
+            "api:groq:openai/gpt-oss-20b"
+        ]
+        has_groq_key = bool(self.council._get_cloud_api_key("groq")) and not getattr(self.council, "local_only_mode", False)
+
+        combos = [
+            (self.combo_estratega, "api:groq:qwen/qwen3.8-27b"),
+            (self.combo_critico, "api:groq:openai/gpt-oss-120b"),
+            (self.combo_director, "api:groq:openai/gpt-oss-120b")
+        ]
+        for combo, groq_default in combos:
             combo.blockSignals(True)
-            prev = combo.currentText()
+            prev = combo.currentText().strip()
             combo.clear()
+            if has_groq_key:
+                for gm in groq_council_models:
+                    combo.addItem(gm)
             for m in installed_models:
-                combo.addItem(m)
-            p_idx = combo.findText(prev)
+                if combo.findText(m) < 0:
+                    combo.addItem(m)
+            # Preservar cualquier modelo Cloud personalizado previo
+            if prev and combo.findText(prev) < 0 and (prev.startswith("api:") or prev.startswith("cloud:")):
+                combo.addItem(prev)
+
+            p_idx = combo.findText(prev) if prev else -1
             if p_idx >= 0:
                 combo.setCurrentIndex(p_idx)
-            elif idx >= 0:
-                combo.setCurrentIndex(idx)
+            elif has_groq_key and combo.findText(groq_default) >= 0:
+                combo.setCurrentIndex(combo.findText(groq_default))
+            elif idx >= 0 and combo.findText(current_model) >= 0:
+                combo.setCurrentIndex(combo.findText(current_model))
             combo.blockSignals(False)
         self._update_role_chips_text()
 

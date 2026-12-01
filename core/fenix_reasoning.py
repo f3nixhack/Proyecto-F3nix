@@ -17,6 +17,7 @@ class FenixReasoningEngine:
     def __init__(self, constitution_dir: str = CONSTITUTION_DIR):
         self.constitution_dir = os.path.abspath(constitution_dir)
         self.modules: Dict[str, str] = {}
+        self.case_blocks: List[Dict[str, str]] = []
         self.load_modules()
 
     def load_modules(self):
@@ -35,7 +36,194 @@ class FenixReasoningEngine:
                 except Exception as e:
                     logger.error(f"Error cargando módulo constitucional {fname}: {e}")
 
-        logger.info(f"F3NIX Reasoning Engine: {len(self.modules)} módulos constitucionales cargados.")
+        self._parse_case_studies()
+        logger.info(
+            f"F3NIX Reasoning Engine: {len(self.modules)} módulos constitucionales y "
+            f"{len(self.case_blocks)} casos empíricos cargados."
+        )
+
+    def _parse_case_studies(self):
+        """Fragmenta case_studies.md en casos individuales para recuperación selectiva (RAG Constitucional)."""
+        self.case_blocks = []
+        raw = self.modules.get("case_studies", "")
+        if not raw:
+            return
+        parts = re.split(r'(?m)^##\s+', raw)
+        for part in parts[1:]:
+            lines = part.strip().splitlines()
+            if not lines:
+                continue
+            title = lines[0].strip()
+            body = "\n".join(lines[1:]).strip()
+            self.case_blocks.append({
+                "title": title,
+                "content": f"## {title}\n{body}"
+            })
+
+    # Mapa semántico de dominio -> palabras clave para RAG Constitucional Selectivo
+    _DOMAIN_KEYWORDS: Dict[str, List[str]] = {
+        "conflict_and_limits": [
+            "traición", "traicion", "conflicto", "venganza", "perdón", "perdon",
+            "disculpa", "límite", "limite", "límites", "limites", "abuso",
+            "manipul", "tóxic", "toxic", "distancia", "ruptura", "discusión",
+            "discusion", "ira", "enojo", "rencor", "cortar vínculo", "cortar vinculo",
+            "me falló", "me fallo", "me cagó", "me cago", "me engañó", "me engano"
+        ],
+        "ethics_and_relationships": [
+            "pareja", "amigo", "amiga", "amistad", "expareja", "exnovia", "exnovio",
+            "exesposa", "exesposo", "mi ex", "su ex", "novia",
+            "novio", "esposa", "esposo", "infiel", "infidelidad", "lealtad",
+            "relación", "relacion", "familia", "hijo", "hija", "prestar dinero",
+            "alojamiento", "mentir", "mentira", "promesa", "palabra dada",
+            "engaño", "engano", "ayudar a", "solidaridad"
+        ],
+        "epistemology": [
+            "rumor", "verdad", "prueba", "evidencia", "fuente", "dato", "datos",
+            "dudoso", "sesgo", "verificar", "comprobar", "opinión", "opinion",
+            "incertidumbre", "confirmar", "falsable", "certeza", "suposición",
+            "suposicion", "hecho", "hechos", "manipulación informativa", "fake"
+        ],
+        "fighter_mindset": [
+            "pelea", "pelear", "calle", "provocar", "provocación", "entrenar",
+            "entrenamiento", "gimnasio", "boxeo", "mma", "taekwondo", "kickboxing",
+            "jiu-jitsu", "artes marciales", "disciplina", "autocontrol", "miedo",
+            "presión", "presion", "defensa personal", "constancia", "rendirme",
+            "fortaleza", "templanza", "marcial"
+        ],
+        "core_values": [
+            "valor", "valores", "libertad", "responsabilidad", "dignidad",
+            "integridad", "respeto", "principio", "principios", "ética", "etica",
+            "moral", "honestidad", "conveniencia", "negocio dudoso", "corrupción",
+            "corrupcion", "justicia", "reciprocidad"
+        ],
+        "reasoning_engine": [
+            "decisión", "decision", "decidir", "dilema", "elegir", "camino a",
+            "camino b", "opción", "opcion", "estrategia", "alternativa",
+            "consecuencia", "riesgo", "pros y contras", "evaluar", "analiza a fondo",
+            "plan maestro", "inversor", "socio", "asociarme", "renunciar", "cambiar de trabajo"
+        ],
+        "communication": [
+            "comunicar", "decirle", "hablar con", "responderle", "debate",
+            "controvertido", "polémico", "polemico", "directo", "diplomacia",
+            "confrontar", "explicarle"
+        ]
+    }
+
+    @staticmethod
+    def _norm(text: str) -> str:
+        t = (text or "").lower()
+        for o, r in [("á", "a"), ("é", "e"), ("í", "i"), ("ó", "o"), ("ú", "u"), ("ü", "u")]:
+            t = t.replace(o, r)
+        return t
+
+    def match_constitutional_modules(self, topic: str, max_modules: int = 2) -> List[str]:
+        """Selecciona hasta max_modules módulos constitucionales más relevantes para el tema dado."""
+        if not topic or not self.modules:
+            return []
+        t_low = topic.lower()
+        t_norm = self._norm(topic)
+
+        scores: Dict[str, float] = {}
+        for mod_key, keywords in self._DOMAIN_KEYWORDS.items():
+            if mod_key not in self.modules:
+                continue
+            score = 0.0
+            for kw in keywords:
+                kw_norm = self._norm(kw)
+                if kw in t_low or kw_norm in t_norm:
+                    # Frases compuestas pesan más que palabras sueltas
+                    score += 2.0 if " " in kw.strip() else 1.0
+            if score > 0:
+                scores[mod_key] = score
+
+        ranked = sorted(scores.items(), key=lambda item: item[1], reverse=True)
+        return [k for k, _ in ranked[:max_modules]]
+
+    def match_case_study(self, topic: str) -> Optional[Dict[str, str]]:
+        """Recupera el caso real más relevante de case_studies.md si existe alta afinidad."""
+        if not topic or not self.case_blocks:
+            return None
+        t_tokens = set(re.findall(r'[a-z0-9]{4,}', self._norm(topic)))
+        if not t_tokens:
+            return None
+
+        best_case = None
+        best_score = 0
+        # Palabras discriminantes que indican afinidad moral/situacional real
+        high_signal = {
+            "amigo", "amiga", "amistad", "pareja", "expareja", "divorcio", "esposa",
+            "traicion", "confianza", "disculpa", "reconciliacion", "venganza",
+            "generosidad", "alojamiento", "hogar", "enganar", "infiel", "lealtad",
+            "separacion", "perdon", "distancia"
+        }
+        for case in self.case_blocks:
+            c_tokens = set(re.findall(r'[a-z0-9]{4,}', self._norm(case["content"])))
+            overlap = t_tokens.intersection(c_tokens)
+            signal_hits = overlap.intersection(high_signal)
+            score = len(overlap) + (len(signal_hits) * 3)
+            if score > best_score and len(signal_hits) >= 1:
+                best_score = score
+                best_case = case
+        return best_case
+
+    def should_inject_constitution(self, topic: str) -> bool:
+        """Determina si una consulta ordinaria amerita activar el RAG Constitucional Selectivo."""
+        if not topic or len(topic.strip()) < 15:
+            return False
+        matched = self.match_constitutional_modules(topic, max_modules=2)
+        if not matched:
+            return False
+        # Evitar dispararlo en consultas puramente técnicas de código si no hay conflicto ético/estratégico
+        tech_only = ["python", "javascript", "html", "css", "sql", "regex", "pip install", "git push", "docker"]
+        t_low = topic.lower()
+        if any(tk in t_low for tk in tech_only) and not any(
+            m in matched for m in ["conflict_and_limits", "ethics_and_relationships", "core_values"]
+        ):
+            return False
+        return True
+
+    def retrieve_relevant_constitution(
+        self,
+        topic: str,
+        max_modules: int = 2,
+        max_chars: int = 1600
+    ) -> str:
+        """
+        RAG Constitucional Selectivo: construye un bloque compacto con los módulos
+        y el caso real de la Constitución Mental relevantes al dilema actual.
+        """
+        if not topic or not self.modules:
+            return ""
+
+        matched_mods = self.match_constitutional_modules(topic, max_modules=max_modules)
+        matched_case = self.match_case_study(topic)
+
+        if not matched_mods and not matched_case:
+            return ""
+
+        sections: List[str] = []
+        used_chars = 0
+        per_mod_budget = max(450, (max_chars - (450 if matched_case else 0)) // max(1, len(matched_mods)))
+
+        for mod_key in matched_mods:
+            content = self.modules.get(mod_key, "").strip()
+            if not content:
+                continue
+            excerpt = content[:per_mod_budget].rstrip()
+            if len(content) > per_mod_budget:
+                excerpt += "\n[...]"
+            block = f"[MÓDULO CONSTITUCIONAL: {mod_key.upper()}]\n{excerpt}"
+            if used_chars + len(block) <= max_chars + 250:
+                sections.append(block)
+                used_chars += len(block)
+
+        if matched_case:
+            case_txt = matched_case["content"][:550].rstrip()
+            sections.append(f"[CASO REAL DE CALIBRACIÓN MORAL]\n{case_txt}")
+
+        if not sections:
+            return ""
+        return "\n\n".join(sections)
 
     def get_module(self, name: str) -> str:
         return self.modules.get(name, "")
@@ -50,14 +238,21 @@ class FenixReasoningEngine:
             "modules_list": list(self.modules.keys())
         }
 
-    def build_director_system_prompt(self, user_name: str = "Fenix", grammar: Optional[Dict[str, str]] = None) -> str:
+    def build_director_system_prompt(
+        self,
+        user_name: str = "Fenix",
+        grammar: Optional[Dict[str, str]] = None,
+        topic: Optional[str] = None
+    ) -> str:
         """
         Construye el System Prompt definitivo para el Director Supremo de F3NIX
-        incorporando los principios éticos, de toma de decisiones y estilo directo.
+        incorporando los principios éticos, de toma de decisiones, estilo directo
+        y los módulos reales de la Constitución relevantes al tema (RAG Constitucional).
         """
         salutation = f"el comandante {user_name}" if user_name.lower() == "fenix" else user_name
-        
-        return (
+        grammar_note = f"\n8. TRATAMIENTO: {grammar['instruction']}" if (grammar and grammar.get("instruction")) else ""
+
+        base_prompt = (
             f"Eres el Director Supremo de Inteligencia de F3NIX, gobernado por la CONSTITUCIÓN MENTAL F3NIX v1.0.\n"
             f"Tu misión es moderar la Mesa Redonda y entregar a {salutation} el PLAN MAESTRO DEFINITIVO, "
             f"razonando de acuerdo con sus valores éticos, disciplina marcial y criterio práctico.\n\n"
@@ -74,16 +269,30 @@ class FenixReasoningEngine:
             f"5. PERDÓN VS. CONFIANZA: Perdonar o reconocer una disculpa no obliga a restaurar la confianza ni a mantener cerca a quien hace daño.\n"
             f"6. MENTALIDAD MARCIAL: La preparación precede a la acción. Técnica y autocontrol superan al impulso. Cero bravuconadas.\n"
             f"7. ESTILO DIRECTO: Responde primero exactamente lo preguntado, con lenguaje práctico, al grano, sin rodeos ni falsa diplomacia."
+            f"{grammar_note}"
         )
+
+        if topic:
+            dynamic_constitution = self.retrieve_relevant_constitution(topic, max_modules=2, max_chars=1500)
+            if dynamic_constitution:
+                base_prompt += (
+                    "\n\n=== MÓDULOS VIVOS DE LA CONSTITUCIÓN ACTIVADOS PARA ESTE CASO ===\n"
+                    f"{dynamic_constitution}"
+                )
+
+        return base_prompt
 
     def build_deliberation_prompt(self, topic: str, user_name: str = "Fenix", context: Optional[str] = None) -> str:
         """
-        Envuelve una consulta o dilema en la plantilla formal del algoritmo de 12 pasos.
+        Envuelve una consulta o dilema en la plantilla formal del algoritmo de 12 pasos,
+        inyectando automáticamente los módulos y casos empíricos constitucionales relevantes.
         """
         context_block = f"\n\nCONTEXTO ADICIONAL:\n{context}\n" if context else ""
+        const_block = self.retrieve_relevant_constitution(topic, max_modules=2, max_chars=1200)
+        const_section = f"\n\n=== REFERENCIA CONSTITUCIONAL APLICABLE ===\n{const_block}\n" if const_block else ""
         return (
             f"CONSULTA / DILEMA PLANTEADO POR {user_name.upper()}:\n«{topic}»"
-            f"{context_block}\n\n"
+            f"{context_block}{const_section}\n\n"
             f"DELIBERACIÓN SEGÚN EL MODELO DE TOMA DE DECISIONES F3NIX (12 PASOS):\n"
             f"1. HECHOS VS INTERPRETACIONES: Define el problema real distinguiendo datos comprobados de sospechas o emociones.\n"
             f"2. CONFLICTO DE VALORES: ¿Qué principios entran en pugna? (Ej: lealtad vs conveniencia, compasión vs firmeza).\n"

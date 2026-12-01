@@ -1,9 +1,10 @@
 import os
 import re
 import json
+import time
 import logging
 import threading
-from typing import List, Dict, Optional, Callable
+from typing import List, Dict, Optional, Callable, Any
 import requests
 
 from core.f3nix_tools import F3nixTools
@@ -29,7 +30,9 @@ class AIEngine:
         rag: Optional[LocalRAG] = None,
         task_manager: Optional[TaskManager] = None,
         groq_api_key: Optional[str] = None,
-        groq_model: str = "qwen/qwen3.8-27b"
+        groq_model: str = "qwen/qwen3.8-27b",
+        local_only_mode: bool = False,
+        self_critique_enabled: bool = True
     ):
         self.base_url = base_url.rstrip("/")
         self.current_model = default_model
@@ -47,9 +50,26 @@ class AIEngine:
         self.turbo_mode: bool = False
         self.friend_mode: bool = False
         self.call_tone: str = "amigo"  # "amigo", "sin_filtro", "director"
+
+        # Motor Híbrido de 3 Velocidades (Groq LPU Cloud + Fallback Offline Ollama)
         self.groq_api_key = groq_api_key
         self.groq_model = groq_model
+        self.groq_models: Dict[str, str] = {
+            "fast": "openai/gpt-oss-20b",
+            "code": groq_model or "qwen/qwen3.8-27b",
+            "deep": "openai/gpt-oss-120b"
+        }
         self.groq_enabled = bool(groq_api_key)
+        self.local_only_mode: bool = bool(local_only_mode)
+        self.self_critique_enabled: bool = bool(self_critique_enabled)
+
+        # Sesión HTTP persistente (keep-alive) y Caché de modelos Ollama (elimina latencia por /api/tags)
+        self._http = requests.Session()
+        self._models_cache: List[str] = []
+        self._models_cache_ts: float = 0.0
+        self._ollama_online_ts: float = 0.0
+        self._ollama_online_val: bool = False
+
         self._chat_lock = threading.Lock()
         self._ensure_valid_model()
         self.warmup_model()
@@ -83,7 +103,7 @@ class AIEngine:
                     "model": self.current_model,
                     "keep_alive": "60m"
                 }
-                requests.post(f"{self.base_url}/api/generate", json=payload, timeout=5)
+                self._http.post(f"{self.base_url}/api/generate", json=payload, timeout=5)
                 logger.info(f"Ollama Warmup completado para {self.current_model} (keep_alive: 60m).")
             except Exception as e:
                 logger.debug(f"Ollama Warmup ignorado: {e}")
@@ -96,6 +116,29 @@ class AIEngine:
         logger.info(f"AIEngine: Modo Turbo {'activado' if self.turbo_mode else 'desactivado'}")
         self._log_activity("Sistema", f"Modo Turbo {'Activado' if self.turbo_mode else 'Desactivado'}", "Respuestas ultra-rápidas")
         return self.turbo_mode
+
+    def set_local_only_mode(self, enabled: bool) -> bool:
+        """Alterna entre Modo 100% Privado Local (solo Ollama) y Modo Híbrido Turbo (Groq LPU + fallback Ollama)."""
+        self.local_only_mode = bool(enabled)
+        label = "🔒 Solo Local (Ollama 100% Privado)" if self.local_only_mode else "⚡ Híbrido Turbo (Groq 3-Velocidades + Ollama)"
+        logger.info(f"AIEngine: Modo de privacidad -> {label}")
+        self._log_activity("Privacidad", label, "Switch de inferencia actualizado")
+        return self.local_only_mode
+
+    def set_self_critique(self, enabled: bool) -> bool:
+        """Activa o desactiva la Auto-Crítica Silenciosa en 2 pasadas para consultas complejas."""
+        self.self_critique_enabled = bool(enabled)
+        logger.info(f"AIEngine: Auto-Crítica Silenciosa {'activada' if self.self_critique_enabled else 'desactivada'}")
+        self._log_activity("Razonamiento", f"Auto-Crítica {'Activada' if self.self_critique_enabled else 'Desactivada'}", "Verificación silenciosa Draft → Auditor")
+        return self.self_critique_enabled
+
+    def is_hybrid_active(self) -> bool:
+        """Retorna True si el motor híbrido Groq está habilitado, tiene clave y no está en Modo Solo Local."""
+        return bool(
+            not getattr(self, "local_only_mode", False)
+            and getattr(self, "groq_enabled", False)
+            and getattr(self, "groq_api_key", None)
+        )
 
     def set_friend_mode(self, enabled: bool) -> bool:
         """Activa o desactiva el Modo Charla Amigo (voz relajada, consejero y con humor)."""
@@ -162,45 +205,323 @@ class AIEngine:
                 f"{memory_block}"
             )
 
-    def _stream_groq_friend(self, user_prompt: str, system_prompt: str):
-        """Genera respuesta en ultra-alta velocidad (sub-segundo ~300ms) usando Groq Cloud API."""
-        if not self.groq_api_key or not getattr(self, "groq_enabled", False):
-            return
+    def select_groq_route(
+        self,
+        prompt: str,
+        is_friend: bool = False,
+        is_steelman: bool = False,
+        is_plan: bool = False,
+        has_external_context: bool = False,
+        is_turbo: bool = False
+    ) -> Dict[str, Any]:
+        """
+        Smart Router Híbrido de 3 Velocidades para Groq LPU:
+          - Tier 1 (fast): openai/gpt-oss-20b (~250-500ms) -> Llamada telefónica y chat ágil
+          - Tier 2 (code): qwen/qwen3.8-27b (~600ms) -> Código, debugging, RAG y documentos
+          - Tier 3 (deep): openai/gpt-oss-120b (~800ms) -> Steelman, dilemas, planes y Director
+        """
+        p_low = (prompt or "").lower()
+        fast_m = self.groq_models.get("fast", "openai/gpt-oss-20b")
+        code_m = self.groq_models.get("code", "qwen/qwen3.8-27b")
+        deep_m = self.groq_models.get("deep", "openai/gpt-oss-120b")
+        allow_critique = bool(getattr(self, "self_critique_enabled", True)) and not is_turbo and not is_friend
+
+        # 1. Modo Llamada Voz a Voz / Colega Amigo
+        if is_friend:
+            tone = getattr(self, "call_tone", "amigo")
+            if tone == "director":
+                return {
+                    "model": deep_m,
+                    "tier": "deep",
+                    "badge": "Director Groq 120B ⚡",
+                    "reasoning_effort": "low",
+                    "max_tokens": 260,
+                    "temperature": 0.65,
+                    "use_self_critique": False
+                }
+            return {
+                "model": fast_m,
+                "tier": "fast",
+                "badge": "Groq 20B ⚡",
+                "reasoning_effort": "low",
+                "max_tokens": 240,
+                "temperature": 0.75,
+                "use_self_critique": False
+            }
+
+        # 2. Steelman / Dilemas Constitucionales / Planificación / Razonamiento Profundo
+        deep_triggers = [
+            "analiza a fondo", "analizar a fondo", "filosofía", "filosofia", "estrategia",
+            "dilema", "decisión", "decision", "arquitectura", "pros y contras",
+            "explica detalladamente", "demuestra", "traición", "traicion", "lealtad",
+            "ética", "etica", "inversor", "asociarme", "renunciar", "conflicto"
+        ]
+        is_deep = is_steelman or is_plan or any(w in p_low for w in deep_triggers)
+        if is_deep:
+            return {
+                "model": deep_m,
+                "tier": "deep",
+                "badge": "Groq 120B 🧠" + (" + Crítica 🔎" if allow_critique else ""),
+                "reasoning_effort": "medium" if not is_turbo else "low",
+                "max_tokens": 950 if not is_turbo else 450,
+                "temperature": 0.55,
+                "use_self_critique": allow_critique
+            }
+
+        # 3. Código, Debugging y Análisis Técnico
+        code_triggers = [
+            "código", "codigo", "python", "flutter", "dart", "sql", "html", "css",
+            "javascript", "typescript", "script", "función", "funcion", "error", "bug",
+            "clase", "endpoint", "api", "refactoriza", "compila", "algoritmo", "git",
+            "json", "yaml", "xml", "regex", "base de datos", "query", "postgres", "powershell"
+        ]
+        if any(w in p_low for w in code_triggers):
+            complex_code = any(w in p_low for w in [
+                "refactor", "optimiza", "audita", "seguridad", "arquitectura",
+                "bug", "error", "diseña", "disena", "explica detalladamente"
+            ]) or len(prompt) >= 60
+            use_crit = allow_critique and complex_code
+            return {
+                "model": code_m,
+                "tier": "code",
+                "badge": "Qwen 27B 💻" + (" + Crítica 🔎" if use_crit else ""),
+                "reasoning_effort": None,
+                "max_tokens": 850 if not is_turbo else 400,
+                "temperature": 0.4,
+                "use_self_critique": use_crit
+            }
+
+        # 4. Contexto externo (RAG, Web, Documentos)
+        if has_external_context:
+            return {
+                "model": code_m,
+                "tier": "code",
+                "badge": "Qwen 27B 📚",
+                "reasoning_effort": None,
+                "max_tokens": 800,
+                "temperature": 0.5,
+                "use_self_critique": False
+            }
+
+        # 5. Chat ágil general de escritorio (sub-segundo)
+        return {
+            "model": fast_m,
+            "tier": "fast",
+            "badge": "Groq 20B ⚡",
+            "reasoning_effort": "low",
+            "max_tokens": 420 if not is_turbo else 220,
+            "temperature": 0.65,
+            "use_self_critique": False
+        }
+
+    def _build_groq_payload(
+        self,
+        model: str,
+        messages: List[Dict[str, str]],
+        max_tokens: int,
+        temperature: float,
+        stream: bool,
+        reasoning_effort: Optional[str] = None
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "stream": stream
+        }
+        # Solo modelos razonadores openai/gpt-oss-* aceptan reasoning_effort
+        if reasoning_effort and "gpt-oss" in model.lower():
+            payload["reasoning_effort"] = reasoning_effort
+        return payload
+
+    def _groq_single_call(
+        self,
+        model: str,
+        messages: List[Dict[str, str]],
+        max_tokens: int = 750,
+        temperature: float = 0.5,
+        reasoning_effort: Optional[str] = "low",
+        timeout: float = 12.0
+    ) -> Optional[str]:
+        """Llamada rápida no-streaming a Groq (usada para Pasada 1 de Auto-Crítica Silenciosa)."""
         url = "https://api.groq.com/openai/v1/chat/completions"
         headers = {
             "Authorization": f"Bearer {self.groq_api_key}",
             "Content-Type": "application/json"
         }
+        payload = self._build_groq_payload(
+            model=model,
+            messages=messages,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            stream=False,
+            reasoning_effort=reasoning_effort
+        )
+        r = self._http.post(url, headers=headers, json=payload, timeout=timeout)
+        if r.status_code == 200:
+            content = r.json().get("choices", [{}])[0].get("message", {}).get("content", "") or ""
+            clean = re.sub(r'<think>[\s\S]*?</think>', '', content).strip()
+            return clean if clean else None
+        logger.warning(f"Groq single call error {r.status_code}: {r.text[:180]}")
+        return None
+
+    def _stream_groq_unified(
+        self,
+        user_prompt: str,
+        user_turn_content: str,
+        system_prompt: str,
+        route: Dict[str, Any],
+        is_plan: bool = False,
+        is_friend: bool = False
+    ):
+        """
+        Motor unificado de streaming sobre Groq LPU con:
+          - Conexión persistente keep-alive (self._http)
+          - Limpieza de bloques <think>
+          - Auto-Crítica Silenciosa en 2 pasadas (Draft -> Auditor 120B -> Respuesta Final)
+          - Extracción automática de [PASO X] y Auto-Memoria
+        """
+        if not self.is_hybrid_active():
+            return
+
+        url = "https://api.groq.com/openai/v1/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {self.groq_api_key}",
+            "Content-Type": "application/json"
+        }
+        model = route["model"]
+        badge = route["badge"]
+        max_tokens = route.get("max_tokens", 500)
+        temperature = route.get("temperature", 0.65)
+        effort = route.get("reasoning_effort")
+        use_critique = route.get("use_self_critique", False)
+
         recent_history = self.history[-4:] if len(self.history) > 4 else self.history
         messages = [{"role": "system", "content": system_prompt}]
         for turn in recent_history:
             messages.append(turn)
-        messages.append({"role": "user", "content": user_prompt})
+        messages.append({"role": "user", "content": user_turn_content})
 
-        payload = {
-            "model": self.groq_model,
-            "messages": messages,
-            "max_tokens": 70,
-            "temperature": 0.7,
-            "stream": True
-        }
+        t_start = time.time()
+        yield {"type": "meta", "brain": badge, "model": model}
 
-        try:
-            r = requests.post(url, headers=headers, json=payload, stream=True, timeout=4.5)
-            if r.status_code == 200:
-                accumulated_text = ""
-                sentence_buffer = ""
-                yield {"type": "meta", "brain": "Groq Ultra-Fast ⚡", "model": self.groq_model}
-                for line in r.iter_lines():
-                    if line:
-                        line_str = line.decode("utf-8")
-                        if line_str.startswith("data: ") and line_str != "data: [DONE]":
-                            data = json.loads(line_str[6:])
-                            delta = data["choices"][0]["delta"].get("content", "")
-                            if delta:
+        # --- AUTO-CRÍTICA SILENCIOSA EN 2 PASADAS (Draft -> Auditor 120B) ---
+        stream_messages = messages
+        stream_model = model
+        stream_effort = effort
+        fallback_draft: Optional[str] = None
+
+        if use_critique:
+            try:
+                yield {
+                    "type": "thought_token",
+                    "content": "🔎 Auto-Crítica silenciosa: auditando borrador...",
+                    "thought_text": "🔎 Pasada 1/2: generando borrador y verificando huecos lógicos, bugs y cero humo..."
+                }
+                draft = self._groq_single_call(
+                    model=model,
+                    messages=messages,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    reasoning_effort="low" if "gpt-oss" in model.lower() else None,
+                    timeout=10.0
+                )
+                if draft:
+                    fallback_draft = draft
+                    yield {
+                        "type": "thought_token",
+                        "content": "⚡ Pasada 2/2: puliendo veredicto final...",
+                        "thought_text": "⚡ Pasada 2/2: eliminando relleno y blindando respuesta definitiva..."
+                    }
+                    auditor_system = (
+                        "Eres el Auditor Cognitivo Silencioso de F3NIX (Pasada 2 de verificación).\n"
+                        "Recibirás la consulta original y un borrador de respuesta.\n"
+                        "TU MISIÓN SILENCIOSA:\n"
+                        "1. Detecta errores lógicos, bugs técnicos, contradicciones, puntos ciegos o 'chamuyo' genérico.\n"
+                        "2. Preserva estrictamente el formato solicitado (ej. etiquetas [PASO X: ...] si es plan, o reglas constitucionales).\n"
+                        "3. Mejora la precisión, concreción y utilidad práctica eliminando relleno.\n"
+                        "4. REGLA ABSOLUTA: Emite ÚNICAMENTE la respuesta final ya corregida y lista para el usuario en español. "
+                        "PROHIBIDO decir 'Aquí tienes la versión mejorada', 'He revisado el borrador' o mencionar el borrador."
+                    )
+                    auditor_user = (
+                        f"[CONSULTA DEL USUARIO]:\n{user_turn_content}\n\n"
+                        f"[BORRADOR A AUDITAR Y SUPERAR]:\n{draft}"
+                    )
+                    stream_messages = [
+                        {"role": "system", "content": auditor_system},
+                        {"role": "user", "content": auditor_user}
+                    ]
+                    stream_model = self.groq_models.get("deep", "openai/gpt-oss-120b")
+                    stream_effort = "low"
+                    self._log_activity("Auto-Crítica", f"{model} → {stream_model}", f"Borrador auditado en {time.time() - t_start:.2f}s")
+            except Exception as crit_err:
+                logger.warning(f"Auto-Crítica Pasada 1 omitida: {crit_err}")
+
+        # --- STREAMING FINAL CON FAILOVER AUTOMÁTICO ENTRE MODELOS GROQ ANTE HTTP 429 ---
+        # Cada modelo de Groq tiene su propio cupo independiente; si uno devuelve 429, rota en <50ms al siguiente.
+        groq_fallback_order = [stream_model]
+        for alt in [
+            self.groq_models.get("fast", "openai/gpt-oss-20b"),
+            self.groq_models.get("deep", "openai/gpt-oss-120b"),
+            self.groq_models.get("code", "qwen/qwen3.8-27b")
+        ]:
+            if alt and alt not in groq_fallback_order:
+                groq_fallback_order.append(alt)
+
+        accumulated_text = ""
+        clean_text = ""
+        sentence_buffer = ""
+        in_think = False
+        used_model = stream_model
+
+        for attempt_model in groq_fallback_order:
+            attempt_effort = stream_effort if attempt_model == stream_model else ("low" if "gpt-oss" in attempt_model.lower() else None)
+            payload = self._build_groq_payload(
+                model=attempt_model,
+                messages=stream_messages,
+                max_tokens=max_tokens,
+                temperature=0.45 if use_critique else temperature,
+                stream=True,
+                reasoning_effort=attempt_effort
+            )
+            try:
+                with self._http.post(url, headers=headers, json=payload, stream=True, timeout=18.0) as r:
+                    if r.status_code == 429:
+                        logger.warning(f"Groq HTTP 429 en {attempt_model}; rotando automáticamente al siguiente modelo Groq...")
+                        continue
+                    if r.status_code == 200:
+                        used_model = attempt_model
+                        for line in r.iter_lines():
+                            if not line:
+                                continue
+                            line_str = line.decode("utf-8", errors="ignore")
+                            if line_str.startswith("data: ") and line_str != "data: [DONE]":
+                                try:
+                                    data = json.loads(line_str[6:])
+                                    delta = data.get("choices", [{}])[0].get("delta", {}).get("content", "")
+                                except Exception:
+                                    continue
+                                if not delta:
+                                    continue
+
                                 accumulated_text += delta
+                                if "<think>" in delta:
+                                    in_think = True
+                                if in_think:
+                                    if "</think>" in accumulated_text:
+                                        in_think = False
+                                        after = accumulated_text.split("</think>", 1)[1]
+                                        if after:
+                                            clean_text = after
+                                            sentence_buffer = after
+                                            yield {"type": "token", "content": after, "full_text": clean_text}
+                                    continue
+
+                                clean_text += delta
                                 sentence_buffer += delta
-                                yield {"type": "token", "content": delta, "full_text": accumulated_text}
+                                yield {"type": "token", "content": delta, "full_text": clean_text}
+
                                 m = re.search(r'([.!?\n])(\s+|$)', sentence_buffer)
                                 if m and len(sentence_buffer.strip()) >= 15:
                                     idx = m.end()
@@ -209,38 +530,98 @@ class AIEngine:
                                         yield {"type": "sentence", "content": candidate}
                                     sentence_buffer = sentence_buffer[idx:]
 
-                if sentence_buffer.strip():
-                    yield {"type": "sentence", "content": sentence_buffer.strip()}
+                        if sentence_buffer.strip():
+                            yield {"type": "sentence", "content": sentence_buffer.strip()}
+                        break
+                    else:
+                        logger.warning(f"Groq HTTP {r.status_code} ({attempt_model}): {r.text[:200]}")
+                        break
+            except Exception as e:
+                logger.warning(f"Groq API falló o timeout ({attempt_model}): {e}")
+                break
+        stream_model = used_model
 
-                clean_text = accumulated_text.strip()
-                if clean_text:
-                    self.history.append({"role": "user", "content": user_prompt})
-                    self.history.append({"role": "assistant", "content": clean_text})
-                    self._save_session()
-                    self._log_activity("Llamada", f"Groq ({self.groq_model})", f"Respuesta en sub-segundo ({len(clean_text)} chars)")
-        except Exception as e:
-            logger.warning(f"Groq API falló o timeout, pasando a Ollama local: {e}")
+        # Si Pasada 2 falló pero tenemos el borrador sano de Pasada 1, entregarlo
+        final_clean = clean_text.strip()
+        if not final_clean and fallback_draft:
+            final_clean = fallback_draft
+            yield {"type": "token", "content": final_clean, "full_text": final_clean}
+            yield {"type": "sentence", "content": final_clean}
 
-    def is_server_online(self) -> bool:
-        """Verifica si el servidor de Ollama está en ejecución."""
+        if final_clean:
+            if is_plan and self.task_manager:
+                step_matches = re.findall(r'\[PASO \d+:\s*([^\]]+)\]', final_clean, re.IGNORECASE)
+                if step_matches:
+                    self.task_manager.add_plan_steps(step_matches)
+                    yield {"type": "plan_steps", "steps": step_matches}
+
+            learned_fact = self.memory.auto_extract_facts(user_prompt)
+            if learned_fact:
+                self._log_activity("Memoria", "Auto-Memoria Aprendida", learned_fact)
+                yield {"type": "auto_memory", "fact": learned_fact}
+
+            self.history.append({"role": "user", "content": user_prompt})
+            self.history.append({"role": "assistant", "content": final_clean})
+            self._save_session()
+            if not is_friend:
+                InstantCache.put_cache(user_prompt, final_clean)
+            if len(self.history) > self.max_history_turns * 2:
+                self.history = self.history[-(self.max_history_turns * 2):]
+
+            elapsed = time.time() - t_start
+            cat = "Llamada" if is_friend else "Inferencia Híbrida"
+            self._log_activity(cat, f"{badge} ({stream_model})", f"Completado en {elapsed:.2f}s ({len(final_clean)} chars)")
+
+    def _stream_groq_friend(self, user_prompt: str, system_prompt: str):
+        """Wrapper compatible para modo llamada/amigo sobre el router híbrido de 3 velocidades."""
+        route = self.select_groq_route(user_prompt, is_friend=True)
+        yield from self._stream_groq_unified(
+            user_prompt=user_prompt,
+            user_turn_content=user_prompt,
+            system_prompt=system_prompt,
+            route=route,
+            is_plan=False,
+            is_friend=True
+        )
+
+    def is_server_online(self, force_refresh: bool = False) -> bool:
+        """Verifica si Ollama está en ejecución con caché de 15s y sesión HTTP persistente."""
+        now = time.time()
+        if not force_refresh and (now - self._ollama_online_ts) < 15.0:
+            return self._ollama_online_val
         try:
-            r = requests.get(f"{self.base_url}/api/tags", timeout=3)
-            return r.status_code == 200
+            r = self._http.get(f"{self.base_url}/api/tags", timeout=2.0)
+            self._ollama_online_val = (r.status_code == 200)
+            self._ollama_online_ts = now
+            if self._ollama_online_val:
+                data = r.json()
+                self._models_cache = [m.get("name", "") for m in data.get("models", []) if m.get("name")]
+                self._models_cache_ts = now
+            return self._ollama_online_val
         except Exception:
+            self._ollama_online_val = False
+            self._ollama_online_ts = now
             return False
 
-    def list_installed_models(self) -> List[str]:
-        """Devuelve la lista de nombres de modelos instalados en Ollama."""
+    def list_installed_models(self, force_refresh: bool = False) -> List[str]:
+        """Devuelve modelos instalados en Ollama usando caché de 60s para cero latencia en cada consulta."""
+        now = time.time()
+        if not force_refresh and self._models_cache and (now - self._models_cache_ts) < 60.0:
+            return list(self._models_cache)
         try:
-            r = requests.get(f"{self.base_url}/api/tags", timeout=2)
+            r = self._http.get(f"{self.base_url}/api/tags", timeout=2.0)
             if r.status_code == 200:
                 data = r.json()
-                return [m.get("name", "") for m in data.get("models", [])]
+                self._models_cache = [m.get("name", "") for m in data.get("models", []) if m.get("name")]
+                self._models_cache_ts = now
+                self._ollama_online_val = True
+                self._ollama_online_ts = now
+                return list(self._models_cache)
         except requests.exceptions.ConnectionError:
             logger.warning(f"Ollama no está en ejecución en {self.base_url}.")
         except Exception as e:
             logger.debug(f"Nota listando modelos de Ollama: {e}")
-        return []
+        return list(self._models_cache)
 
     def _ensure_valid_model(self):
         """Si el modelo por defecto no existe, busca una alternativa instalada dando prioridad a modelos rápidos."""
@@ -953,22 +1334,25 @@ class AIEngine:
                 desktop_context = f"\n[VENTANA ACTIVA]: {win_info['app_name']} - «{win_info['title'][:60]}»\n"
 
             current_extras = f"{rag_context}{web_context}{doc_context}{clip_context}{desktop_context}"
+            has_external_context = bool(web_context.strip() or doc_context.strip() or rag_context.strip())
+            is_friend = getattr(self, "friend_mode", False)
 
-            if getattr(self, "friend_mode", False):
+            # RAG Constitucional Selectivo: inyecta dinámicamente módulos vivos y casos reales relevantes
+            const_block = ""
+            if is_steelman or self.reasoning.should_inject_constitution(user_prompt):
+                const_block = self.reasoning.retrieve_relevant_constitution(user_prompt, max_modules=2, max_chars=1300)
+                if const_block:
+                    matched_names = self.reasoning.match_constitutional_modules(user_prompt, max_modules=2)
+                    self._log_activity("Constitución", f"RAG Activado ({', '.join(matched_names) or 'casos'})", user_prompt[:55])
+
+            if is_friend:
                 system_prompt = self._build_call_personality_prompt(salutation, memory_block)
+                if const_block and getattr(self, "call_tone", "amigo") == "director":
+                    system_prompt += f"\n\n[CONSTITUCIÓN ACTIVA]:\n{const_block}"
                 tone_label = getattr(self, "call_tone", "amigo").upper()
                 user_turn_content = f"{current_extras}[LLAMADA VOZ A VOZ ({tone_label})]:\n{user_prompt}" if current_extras.strip() else user_prompt
-
-                # Inferencia ultra-rápida de llamada con Groq (< 400ms) con fallback a Ollama
-                if getattr(self, "groq_enabled", False) and getattr(self, "groq_api_key", None):
-                    groq_worked = False
-                    for chunk in self._stream_groq_friend(user_prompt, system_prompt):
-                        groq_worked = True
-                        yield chunk
-                    if groq_worked:
-                        return
             elif is_steelman:
-                system_prompt = self.reasoning.build_director_system_prompt(salutation)
+                system_prompt = self.reasoning.build_director_system_prompt(salutation, topic=user_prompt)
                 user_turn_content = self.reasoning.build_deliberation_prompt(user_prompt, salutation, context=current_extras)
             elif is_plan:
                 system_prompt = (
@@ -980,6 +1364,8 @@ class AIEngine:
                     "3. Concluye con un resumen motivador indicando por qué paso comenzar hoy.\n"
                     f"{memory_block}"
                 )
+                if const_block:
+                    system_prompt += f"\n\n[CONSTITUCIÓN MENTAL APLICABLE]:\n{const_block}"
                 user_turn_content = f"{current_extras}[META A PLANIFICAR]:\n{user_prompt}" if current_extras.strip() else user_prompt
             else:
                 system_prompt = (
@@ -990,18 +1376,45 @@ class AIEngine:
                     "3. PRECISIÓN: Si te solicitan explicaciones técnicas, código o planes, sé claro, estructurado y directo al grano.\n\n"
                     f"{memory_block}"
                 )
+                if const_block:
+                    system_prompt += f"\n\n=== PRINCIPIOS CONSTITUCIONALES ACTIVADOS PARA ESTA CONSULTA ===\n{const_block}"
                 user_turn_content = f"{current_extras}[CONSULTA]:\n{user_prompt}" if current_extras.strip() else user_prompt
 
+            # --- MOTOR HÍBRIDO DE 3 VELOCIDADES (Groq LPU sub-segundo + Auto-Crítica Silenciosa) ---
+            if self.is_hybrid_active():
+                route = self.select_groq_route(
+                    user_prompt,
+                    is_friend=is_friend,
+                    is_steelman=is_steelman,
+                    is_plan=is_plan,
+                    has_external_context=has_external_context,
+                    is_turbo=is_turbo
+                )
+                groq_produced_tokens = False
+                for chunk in self._stream_groq_unified(
+                    user_prompt=user_prompt,
+                    user_turn_content=user_turn_content,
+                    system_prompt=system_prompt,
+                    route=route,
+                    is_plan=is_plan,
+                    is_friend=is_friend
+                ):
+                    if chunk.get("type") == "token":
+                        groq_produced_tokens = True
+                    yield chunk
+                if groq_produced_tokens:
+                    return
+                logger.info("Groq no devolvió respuesta; ejecutando fallback transparente a Ollama local.")
+
             if not self.is_server_online():
-                err = "Error: No se pudo conectar con Ollama. Asegúrate de que el servicio esté iniciado."
+                err = "Error: No se pudo conectar con Ollama (y Groq no respondió). Asegúrate de que Ollama esté iniciado."
                 yield {"type": "error", "content": err}
                 return
 
-            # Smart Router
+            # Smart Router Local (Ollama)
             model_to_use, brain_badge = self.select_optimal_model(user_prompt, is_turbo=is_turbo, has_image=False)
             yield {"type": "meta", "brain": brain_badge, "model": model_to_use}
 
-            has_external_context = bool(web_context.strip() or doc_context.strip() or rag_context.strip())
             is_deep_request = "Razonamiento" in brain_badge or "Código" in brain_badge or is_steelman
 
             if getattr(self, "friend_mode", False):
@@ -1060,7 +1473,7 @@ class AIEngine:
             is_thinking = False
 
             try:
-                with requests.post(f"{self.base_url}/api/chat", json=payload, stream=True, timeout=90) as response:
+                with self._http.post(f"{self.base_url}/api/chat", json=payload, stream=True, timeout=90) as response:
                     if response.status_code == 200:
                         for line in response.iter_lines():
                             if not line:
@@ -1350,17 +1763,26 @@ class AIEngine:
             desktop_context = f"\n[VENTANA ACTIVA]: {win_info['app_name']} - «{win_info['title'][:60]}»\n"
 
         current_extras = f"{rag_context}{web_context}{doc_context}{clip_context}{desktop_context}"
+        has_external_context = bool(
+            (web_context and web_context.strip()) or
+            (doc_context and doc_context.strip()) or
+            (rag_context and rag_context.strip())
+        )
+        is_friend = getattr(self, "friend_mode", False)
 
-        if getattr(self, "friend_mode", False):
+        # RAG Constitucional Selectivo
+        const_block = ""
+        if is_steelman or self.reasoning.should_inject_constitution(user_prompt):
+            const_block = self.reasoning.retrieve_relevant_constitution(user_prompt, max_modules=2, max_chars=1300)
+
+        if is_friend:
             system_prompt = self._build_call_personality_prompt(salutation, memory_block)
+            if const_block and getattr(self, "call_tone", "amigo") == "director":
+                system_prompt += f"\n\n[CONSTITUCIÓN ACTIVA]:\n{const_block}"
             tone_label = getattr(self, "call_tone", "amigo").upper()
             user_turn_content = f"{current_extras}[LLAMADA VOZ A VOZ ({tone_label})]:\n{user_prompt}" if current_extras.strip() else user_prompt
-            if getattr(self, "groq_enabled", False) and getattr(self, "groq_api_key", None):
-                groq_tokens = [c.get("content", "") for c in self._stream_groq_friend(user_prompt, system_prompt) if c.get("type") == "token"]
-                if groq_tokens:
-                    return "".join(groq_tokens)
         elif is_steelman:
-            system_prompt = self.reasoning.build_director_system_prompt(salutation)
+            system_prompt = self.reasoning.build_director_system_prompt(salutation, topic=user_prompt)
             user_turn_content = self.reasoning.build_deliberation_prompt(user_prompt, salutation, context=current_extras)
         elif is_plan:
             system_prompt = (
@@ -1372,6 +1794,8 @@ class AIEngine:
                 "3. Concluye con un resumen motivador indicando por qué paso comenzar hoy.\n"
                 f"{memory_block}"
             )
+            if const_block:
+                system_prompt += f"\n\n[CONSTITUCIÓN MENTAL APLICABLE]:\n{const_block}"
             user_turn_content = f"{current_extras}[META A PLANIFICAR]:\n{user_prompt}" if current_extras.strip() else user_prompt
         else:
             system_prompt = (
@@ -1382,7 +1806,34 @@ class AIEngine:
                 "3. PRECISIÓN: Si te solicitan explicaciones técnicas, código o planes, sé claro, estructurado y directo al grano.\n\n"
                 f"{memory_block}"
             )
+            if const_block:
+                system_prompt += f"\n\n=== PRINCIPIOS CONSTITUCIONALES ACTIVADOS PARA ESTA CONSULTA ===\n{const_block}"
             user_turn_content = f"{current_extras}[CONSULTA]:\n{user_prompt}" if current_extras.strip() else user_prompt
+
+        # Motor Híbrido de 3 Velocidades (Groq LPU + fallback automático a Ollama)
+        if self.is_hybrid_active():
+            route = self.select_groq_route(
+                user_prompt,
+                is_friend=is_friend,
+                is_steelman=is_steelman,
+                is_plan=is_plan,
+                has_external_context=has_external_context,
+                is_turbo=is_turbo
+            )
+            groq_tokens = [
+                c.get("content", "")
+                for c in self._stream_groq_unified(
+                    user_prompt=user_prompt,
+                    user_turn_content=user_turn_content,
+                    system_prompt=system_prompt,
+                    route=route,
+                    is_plan=is_plan,
+                    is_friend=is_friend
+                )
+                if c.get("type") == "token"
+            ]
+            if groq_tokens:
+                return "".join(groq_tokens).strip()
 
         if not self.is_server_online():
             return "Error: No se pudo conectar con Ollama. Asegúrate de que el servicio esté iniciado en tu sistema."
@@ -1392,13 +1843,6 @@ class AIEngine:
             "código", "codigo", "explica a fondo", "detalle", "detallado",
             "paso a paso", "analiza a fondo", "escribe un", "redacta un", "estrategia"
         ]) or is_steelman
-
-        # Detectar si hay contextos externos (web, documentos, RAG) que generan respuestas largas
-        has_external_context = bool(
-            (web_context and web_context.strip()) or
-            (doc_context and doc_context.strip()) or
-            (rag_context and rag_context.strip())
-        )
 
         # num_predict: más tokens cuando hay contexto externo para no cortar la respuesta a mitad
         if getattr(self, "friend_mode", False):
@@ -1453,7 +1897,7 @@ class AIEngine:
         }
 
         try:
-            response = requests.post(
+            response = self._http.post(
                 f"{self.base_url}/api/chat",
                 json=payload,
                 timeout=90

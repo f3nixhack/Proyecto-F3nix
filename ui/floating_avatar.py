@@ -114,6 +114,7 @@ class FloatingAvatar(QWidget):
     hands_free_toggled = pyqtSignal(bool)
     friend_mode_toggled = pyqtSignal(bool)
     open_call_dialog_requested = pyqtSignal()
+    local_only_toggled = pyqtSignal(bool)
 
     def __init__(self, avatar_path: str = "thruster_avatar.jpg"):
         super().__init__()
@@ -131,6 +132,7 @@ class FloatingAvatar(QWidget):
         self.state_colors = dict(AVATAR_THEMES["cyberpunk"]["colors"])
         self.hands_free_active = False
         self.is_friend_mode = False
+        self.local_only_mode = False
 
         # Habilitar arrastrar y soltar archivos directamente sobre el avatar
         self.setAcceptDrops(True)
@@ -470,12 +472,16 @@ class FloatingAvatar(QWidget):
     def set_brain_badge(self, badge: str):
         """Actualiza la insignia del cerebro activo en el HUD."""
         icon_map = {
+            "Crítica": "🔎",
+            "120B": "🧠",
+            "Qwen": "💻",
             "Código": "💻",
             "Razonamiento": "🧠",
             "Abogado": "⚖️",
             "Steelman": "⚖️",
             "Planificador": "🎯",
             "Visión": "👁️",
+            "Groq": "⚡",
             "Turbo": "⚡",
             "Ágil": "⚡",
             "Sistema": "⚙️",
@@ -744,6 +750,12 @@ class FloatingAvatar(QWidget):
         mini_act = menu.addAction("🔮 Modo Mini-Orbe Zen" if not getattr(self, "is_mini_mode", False) else "🔮 Expandir HUD Completo")
         is_turbo = getattr(self, "turbo_mode", True)
         turbo_act = menu.addAction("⚡ Modo Turbo: Activo (5-10s)" if is_turbo else "⚡ Activar Modo Turbo (5-10s)")
+        is_local = getattr(self, "local_only_mode", False)
+        privacy_act = menu.addAction(
+            "🔒 Motor: SOLO LOCAL (100% Ollama) ➔ Cambiar a Híbrido Groq"
+            if is_local else
+            "⚡ Motor: HÍBRIDO GROQ (Sub-segundo) ➔ Cambiar a Solo Local 🔒"
+        )
 
         # Guía Rápida visual para no tener que adivinar comandos
         guide_act = menu.addAction("📖 ¿Cómo usar a F3NIX? (Guía de Superpoderes)")
@@ -862,6 +874,15 @@ class FloatingAvatar(QWidget):
             self.turbo_mode = not getattr(self, "turbo_mode", True)
             self.toggle_turbo_requested.emit()
             self.show_subtitle_message("Sistema", f"Modo Turbo {'activado (5-10s)' if self.turbo_mode else 'desactivado (Reflexión)'}")
+        elif action == privacy_act:
+            self.local_only_mode = not getattr(self, "local_only_mode", False)
+            self.local_only_toggled.emit(self.local_only_mode)
+            msg = (
+                "🔒 Modo 100% Privado Local activado: todo corre solo en tu Ollama local."
+                if self.local_only_mode else
+                "⚡ Modo Híbrido Groq activado: respuestas sub-segundo (120B/27B/20B) con fallback automático a Ollama."
+            )
+            self.show_subtitle_message("Privacidad", msg)
         elif action == guide_act:
             self.open_quick_guide_requested.emit()
         elif action == cmd_deck_act:

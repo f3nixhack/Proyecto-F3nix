@@ -78,13 +78,17 @@ class ThrusterApp:
                 pass
 
         groq_model = config.get("groq_model", "qwen/qwen3.8-27b")
+        local_only_mode = bool(config.get("local_only_mode", False))
+        self_critique_enabled = bool(config.get("self_critique_enabled", True))
 
-        # 1. Inicializar Motores de IA y Memoria (con Groq Cloud ultra-rápido y fallback Ollama)
+        # 1. Inicializar Motores de IA y Memoria (Motor Híbrido 3-Velocidades Groq + fallback Ollama)
         self.ai = AIEngine(
             base_url=config.get("ollama_url", "http://localhost:11434"),
             default_model=config.get("model", "thruster_ai"),
             groq_api_key=groq_api_key if config.get("groq_enabled", True) else None,
-            groq_model=groq_model
+            groq_model=groq_model,
+            local_only_mode=local_only_mode,
+            self_critique_enabled=self_critique_enabled
         )
         self.memory = self.ai.memory
 
@@ -116,9 +120,12 @@ class ThrusterApp:
         # 3. Inicializar Mesa Redonda Multi-IA y Workspace F3NIX Studio
         self.council = MultiAgentCouncil(
             base_url=config.get("ollama_url", "http://localhost:11434"),
-            vault=self.memory
+            vault=self.memory,
+            local_only_mode=local_only_mode
         )
         self.studio = F3nixStudio(memory_vault=self.memory, rag=self.ai.rag, council=self.council, speaker=self.speaker)
+        self.studio.set_local_only_ui_state(local_only_mode, emit_signal=False)
+        self.hud.local_only_mode = local_only_mode
         self.studio.sync_models_and_voices(
             installed_models,
             self.ai.current_model,
@@ -129,9 +136,10 @@ class ThrusterApp:
         self.listener = VoiceListener(
             ptt_key=config.get("ptt_key", "f12"),
             language=config.get("stt_language", "es-ES"),
-            groq_api_key=groq_api_key if config.get("groq_whisper", True) else None,
+            groq_api_key=groq_api_key if (config.get("groq_whisper", True) and not local_only_mode) else None,
             parent=self.hud
         )
+        self._groq_api_key = groq_api_key
         self.listener.start_listening_signal.connect(self.on_start_listening)
         self.listener.stop_listening_signal.connect(self.on_stop_listening)
         self.listener.transcription_ready.connect(self.on_transcription_ready)
@@ -181,6 +189,7 @@ class ThrusterApp:
         self.hud.hands_free_toggled.connect(self.on_hands_free_toggled)
         self.hud.friend_mode_toggled.connect(self.on_friend_mode_toggled)
         self.hud.open_call_dialog_requested.connect(self.open_call_dialog)
+        self.hud.local_only_toggled.connect(self.on_local_only_mode_changed)
         self.hud.interrupt_requested.connect(self.interrupt_ai)
 
         # Conectar señales del Studio
@@ -192,6 +201,7 @@ class ThrusterApp:
         self.studio.debate_concluded.connect(self.on_debate_concluded)
         self.studio.open_model_store_requested.connect(self.open_model_store)
         self.studio.open_doctor_requested.connect(self.open_environment_doctor)
+        self.studio.local_only_mode_changed.connect(self.on_local_only_mode_changed)
         self.studio.window_closed.connect(self.on_studio_closed)
 
         # Conectar callbacks de IA (temporizadores y telemetría de actividad)
@@ -600,6 +610,32 @@ class ThrusterApp:
             self.studio.btn_turbo_toggle.blockSignals(True)
             self.studio.btn_turbo_toggle.setChecked(new_state)
             self.studio.btn_turbo_toggle.blockSignals(False)
+
+    def on_local_only_mode_changed(self, local_only: bool):
+        """Sincroniza el switch ⚡ Híbrido Groq vs 🔒 Solo Local (100% Ollama) en todo F3NIX."""
+        local_only = bool(local_only)
+        self.ai.set_local_only_mode(local_only)
+        self.council.set_local_only_mode(local_only)
+        self.hud.local_only_mode = local_only
+
+        # Sincronizar Groq Whisper del listener con privacidad
+        if hasattr(self, "listener") and self.listener:
+            if local_only:
+                self.listener.groq_whisper_enabled = False
+            else:
+                self.listener.groq_api_key = getattr(self, "_groq_api_key", None)
+                self.listener.groq_whisper_enabled = bool(self.listener.groq_api_key and self.config.get("groq_whisper", True))
+
+        if hasattr(self, "studio") and self.studio:
+            self.studio.set_local_only_ui_state(local_only, emit_signal=False)
+            self.studio.sync_models_and_voices(
+                self.ai.list_installed_models(),
+                self.ai.current_model,
+                self.speaker.current_voice
+            )
+
+        self.config["local_only_mode"] = local_only
+        save_config(self.config)
 
     def _get_user_name(self) -> str:
         """Obtiene de forma segura el nombre del usuario configurado."""

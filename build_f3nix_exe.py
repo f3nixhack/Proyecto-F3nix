@@ -67,8 +67,8 @@ def build():
         exe_path = os.path.join(dist_path, "F3NIX.exe")
         print(f"📂 Ubicación del ejecutable:\n   {exe_path}\n")
 
-        # Asegurar copia directa de assets en la raíz de release y dist
-        for asset in ["thruster_avatar.jpg", "f3nix_icon.ico", "config.json", "f3nix_memory.json"]:
+        # Asegurar copia directa de assets en la raíz de release y dist (incluyendo claves locales f3nix_secrets.json)
+        for asset in ["thruster_avatar.jpg", "f3nix_icon.ico", "config.json", "f3nix_memory.json", "f3nix_secrets.json"]:
             if os.path.exists(asset):
                 for target_dir in ["release/F3NIX", "dist/F3NIX"]:
                     if os.path.exists(target_dir):
