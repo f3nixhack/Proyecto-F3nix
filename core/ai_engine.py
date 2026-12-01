@@ -74,15 +74,51 @@ class AIEngine:
         self._ensure_valid_model()
         self.warmup_model()
 
+    _GENERIC_REFUSAL_MARKERS = (
+        "lo siento, pero no puedo ayudar con eso",
+        "lo siento, no puedo ayudar con eso",
+        "lo siento, pero no puedo ayudarte con eso",
+        "lo siento, no puedo ayudarte con eso",
+        "i'm sorry, but i can't help with that",
+        "i'm sorry, i can't help with that",
+        "i cannot help with that",
+        "i can't assist with that"
+    )
+
+    @classmethod
+    def _is_generic_refusal(cls, text: str) -> bool:
+        """Detecta rechazos genéricos falsos positivos (típicos de filtros hiper-sensibles)."""
+        t = (text or "").strip().lower()
+        if not t or len(t) > 130:
+            return False
+        return any(m in t for m in cls._GENERIC_REFUSAL_MARKERS)
+
     def _load_session(self) -> List[Dict[str, str]]:
-        """Carga el historial de la última conversación para persistencia de sesión."""
+        """Carga el historial de la última conversación depurando rechazos falsos envenenados."""
         if os.path.exists(self.session_file):
             try:
                 with open(self.session_file, "r", encoding="utf-8") as f:
                     data = json.load(f)
                     if isinstance(data, list):
-                        logger.info(f"Sesión anterior recuperada: {len(data)} turnos.")
-                        return data[-(self.max_history_turns * 2):]
+                        cleaned: List[Dict[str, str]] = []
+                        i = 0
+                        while i < len(data):
+                            turn = data[i]
+                            if (
+                                i + 1 < len(data)
+                                and turn.get("role") == "user"
+                                and data[i + 1].get("role") == "assistant"
+                                and self._is_generic_refusal(data[i + 1].get("content", ""))
+                            ):
+                                i += 2  # Saltar par envenenado con rechazo genérico
+                                continue
+                            if turn.get("role") == "assistant" and self._is_generic_refusal(turn.get("content", "")):
+                                i += 1
+                                continue
+                            cleaned.append(turn)
+                            i += 1
+                        logger.info(f"Sesión anterior recuperada: {len(cleaned)} turnos limpios.")
+                        return cleaned[-(self.max_history_turns * 2):]
             except Exception as e:
                 logger.error(f"Error cargando sesión anterior: {e}")
         return []
@@ -458,21 +494,19 @@ class AIEngine:
             except Exception as crit_err:
                 logger.warning(f"Auto-Crítica Pasada 1 omitida: {crit_err}")
 
-        # --- STREAMING FINAL CON FAILOVER AUTOMÁTICO ENTRE MODELOS GROQ ANTE HTTP 429 ---
-        # Cada modelo de Groq tiene su propio cupo independiente; si uno devuelve 429, rota en <50ms al siguiente.
+        # --- STREAMING FINAL CON FAILOVER AUTOMÁTICO ANTE 429, VACÍO O FALSO RECHAZO ---
+        # Si un modelo gpt-oss emite vacío o falso rechazo genérico, rota silenciosamente a Qwen 27B
+        # (y si hace falta, chat_stream caerá a Ollama local) sin mostrar ni guardar el rechazo.
         groq_fallback_order = [stream_model]
         for alt in [
+            self.groq_models.get("code", "qwen/qwen3.8-27b"),
             self.groq_models.get("fast", "openai/gpt-oss-20b"),
-            self.groq_models.get("deep", "openai/gpt-oss-120b"),
-            self.groq_models.get("code", "qwen/qwen3.8-27b")
+            self.groq_models.get("deep", "openai/gpt-oss-120b")
         ]:
             if alt and alt not in groq_fallback_order:
                 groq_fallback_order.append(alt)
 
-        accumulated_text = ""
         clean_text = ""
-        sentence_buffer = ""
-        in_think = False
         used_model = stream_model
 
         for attempt_model in groq_fallback_order:
@@ -485,12 +519,21 @@ class AIEngine:
                 stream=True,
                 reasoning_effort=attempt_effort
             )
+            accumulated_text = ""
+            attempt_clean = ""
+            sentence_buffer = ""
+            pending_buffer = ""
+            flushed_initial = not ("gpt-oss" in attempt_model.lower())
+            in_think = False
+            got_200 = False
+
             try:
                 with self._http.post(url, headers=headers, json=payload, stream=True, timeout=18.0) as r:
                     if r.status_code == 429:
                         logger.warning(f"Groq HTTP 429 en {attempt_model}; rotando automáticamente al siguiente modelo Groq...")
                         continue
                     if r.status_code == 200:
+                        got_200 = True
                         used_model = attempt_model
                         for line in r.iter_lines():
                             if not line:
@@ -513,14 +556,28 @@ class AIEngine:
                                         in_think = False
                                         after = accumulated_text.split("</think>", 1)[1]
                                         if after:
-                                            clean_text = after
-                                            sentence_buffer = after
-                                            yield {"type": "token", "content": after, "full_text": clean_text}
+                                            attempt_clean = after
+                                            if flushed_initial:
+                                                sentence_buffer = after
+                                                yield {"type": "token", "content": after, "full_text": attempt_clean}
+                                            else:
+                                                pending_buffer = after
                                     continue
 
-                                clean_text += delta
+                                attempt_clean += delta
+
+                                # En modelos gpt-oss retenemos los primeros ~65 chars (~80ms) para filtrar falsos rechazos
+                                if not flushed_initial:
+                                    pending_buffer += delta
+                                    if len(pending_buffer) >= 65 and not self._is_generic_refusal(pending_buffer):
+                                        flushed_initial = True
+                                        sentence_buffer += pending_buffer
+                                        yield {"type": "token", "content": pending_buffer, "full_text": attempt_clean}
+                                        pending_buffer = ""
+                                    continue
+
                                 sentence_buffer += delta
-                                yield {"type": "token", "content": delta, "full_text": clean_text}
+                                yield {"type": "token", "content": delta, "full_text": attempt_clean}
 
                                 m = re.search(r'([.!?\n])(\s+|$)', sentence_buffer)
                                 if m and len(sentence_buffer.strip()) >= 15:
@@ -530,25 +587,40 @@ class AIEngine:
                                         yield {"type": "sentence", "content": candidate}
                                     sentence_buffer = sentence_buffer[idx:]
 
+                        # Revisar si la respuesta retenida o final es vacía o un rechazo genérico falso positivo
+                        if not attempt_clean.strip() or self._is_generic_refusal(attempt_clean):
+                            logger.warning(f"Groq ({attempt_model}) devolvió vacío o rechazo genérico ('{attempt_clean[:60]}'); reintentando con modelo alternativo...")
+                            continue
+
+                        if not flushed_initial and pending_buffer:
+                            sentence_buffer += pending_buffer
+                            yield {"type": "token", "content": pending_buffer, "full_text": attempt_clean}
+                            pending_buffer = ""
+
                         if sentence_buffer.strip():
                             yield {"type": "sentence", "content": sentence_buffer.strip()}
+
+                        clean_text = attempt_clean
                         break
                     else:
                         logger.warning(f"Groq HTTP {r.status_code} ({attempt_model}): {r.text[:200]}")
-                        break
+                        continue
             except Exception as e:
                 logger.warning(f"Groq API falló o timeout ({attempt_model}): {e}")
-                break
+                if got_200 and attempt_clean.strip() and not self._is_generic_refusal(attempt_clean):
+                    clean_text = attempt_clean
+                    break
+                continue
         stream_model = used_model
 
         # Si Pasada 2 falló pero tenemos el borrador sano de Pasada 1, entregarlo
         final_clean = clean_text.strip()
-        if not final_clean and fallback_draft:
+        if (not final_clean or self._is_generic_refusal(final_clean)) and fallback_draft and not self._is_generic_refusal(fallback_draft):
             final_clean = fallback_draft
             yield {"type": "token", "content": final_clean, "full_text": final_clean}
             yield {"type": "sentence", "content": final_clean}
 
-        if final_clean:
+        if final_clean and not self._is_generic_refusal(final_clean):
             if is_plan and self.task_manager:
                 step_matches = re.findall(r'\[PASO \d+:\s*([^\]]+)\]', final_clean, re.IGNORECASE)
                 if step_matches:
@@ -1293,8 +1365,13 @@ class AIEngine:
 
             clip_context = ""
             if clipboard_text and len(clipboard_text.strip()) > 3:
-                clip_triggers = ["portapapeles", "copiado", "este texto", "este código", "este codigo", "analiza esto"]
-                if any(ct in p_clean for ct in clip_triggers) or len(clipboard_text.strip()) < 1000:
+                clip_triggers = [
+                    "portapapeles", "copiado", "copié", "copie", "este texto",
+                    "este código", "este codigo", "analiza esto", "revisa esto",
+                    "explica esto", "corrige esto", "pegué", "pegue", "lo copiado"
+                ]
+                # Solo inyectar portapapeles cuando el usuario lo pide explícitamente (evita contaminar charlas)
+                if any(ct in p_clean for ct in clip_triggers):
                     clip_context = f"\n[CONTENIDO DEL PORTAPAPELES]:\n{clipboard_text.strip()[:1500]}\n"
 
             # 5. Memoria en 2 Capas

@@ -279,36 +279,40 @@ class FloatingAvatar(QWidget):
         self.close_app_btn.clicked.connect(self.quit_requested.emit)
 
         title_row.addWidget(self.title_label)
-        title_row.addWidget(self.help_btn)
-        title_row.addWidget(self.friend_chat_btn)
-        title_row.addWidget(self.vision_btn)
-        title_row.addWidget(self.audio_summary_btn)
-        title_row.addWidget(self.tasks_btn)
-        title_row.addWidget(self.studio_btn)
-        title_row.addWidget(self.mini_mode_btn)
         title_row.addWidget(self.brain_badge_label)
+        title_row.addStretch()
         title_row.addWidget(self.close_app_btn)
 
-        title_row.addStretch()
+        # Segunda fila limpia de accesos rápidos (evita que 'PROYECTO F3NIX' se recorte)
+        tools_row = QHBoxLayout()
+        tools_row.setSpacing(5)
+        tools_row.addWidget(self.help_btn)
+        tools_row.addWidget(self.friend_chat_btn)
+        tools_row.addWidget(self.vision_btn)
+        tools_row.addWidget(self.audio_summary_btn)
+        tools_row.addWidget(self.tasks_btn)
+        tools_row.addWidget(self.studio_btn)
+        tools_row.addWidget(self.mini_mode_btn)
+        tools_row.addStretch()
 
         self.status_label = QLabel(STATE_LABELS["idle"])
         self.status_label.setStyleSheet(f"color: {STATE_COLORS['idle'].name()}; font-size: 12px; font-weight: 600;")
 
         self.hints_list = [
             "Mantén F12 para hablar",
-            "💡 Clic en [☕] para activar Modo Charla Amigo (con humor y relax)",
-            "💡 Doble clic en el avatar para abrir F3NIX Studio",
-            "💡 Clic en [🏛️] para abrir Mesa Redonda y Studio",
-            "💡 Clic en [✕] para cerrar el programa por completo",
-            "💡 Clic derecho para ver todos los ajustes y opciones",
-            "💡 Clic en [🔮] para activar Modo Mini-Orbe Zen",
-            "💡 Di 'Dame mi reporte' para tu briefing matutino",
-            "💡 Di 'Activa modo programación' o 'modo enfoque'",
-            "💡 Di 'Qué ventana tengo abierta' para ver tu app actual",
-            "💡 Di 'Historial de portapapeles' para ver tus copias"
+            "💡 Clic en [☕] para Llamada Voz a Voz",
+            "💡 Doble clic en el avatar para F3NIX Studio",
+            "💡 Clic en [🏛️] para Mesa Redonda y Studio",
+            "💡 Clic en [✕] para cerrar F3NIX",
+            "💡 Clic derecho para ajustes y Modo Local 🔒",
+            "💡 Clic en [🔮] para Modo Mini-Orbe Zen",
+            "💡 Di 'Dame mi reporte' para tu briefing",
+            "💡 Di 'Qué ventana tengo abierta'",
+            "💡 Di 'Historial de portapapeles'"
         ]
         self.current_hint_idx = 0
         self.hint_label = QLabel(self.hints_list[0])
+        self.hint_label.setWordWrap(True)
         self.hint_label.setStyleSheet("color: #00E5FF; font-size: 10px;")
 
         # Timer para rotar sugerencias útiles cada 6 segundos
@@ -317,10 +321,10 @@ class FloatingAvatar(QWidget):
         self.hint_timer.start(6000)
 
         info_layout.addLayout(title_row)
+        info_layout.addLayout(tools_row)
         info_layout.addWidget(self.status_label)
         info_layout.addWidget(self.hint_label)
-        top_container.addWidget(self.info_container)
-        top_container.addStretch()
+        top_container.addWidget(self.info_container, 1)
 
         layout.addLayout(top_container)
 
