@@ -477,10 +477,12 @@ class F3nixStudio(QMainWindow):
         self.voice_combo = QComboBox()
         self.voice_combo.setMinimumWidth(150)
         voices = {
-            "es-MX-JorgeNeural": "Jorge (México)",
-            "es-ES-AlvaroNeural": "Álvaro (España)",
-            "es-ES-ElviraNeural": "Elvira (España)",
-            "es-MX-DaliaNeural": "Dalia (México)"
+            "es-AR-TomasNeural": "🇦🇷 Tomás (Argentina)",
+            "es-AR-ElenaNeural": "🇦🇷 Elena (Argentina)",
+            "es-MX-JorgeNeural": "🇲🇽 Jorge (México)",
+            "es-ES-AlvaroNeural": "🇪🇸 Álvaro (España)",
+            "es-ES-ElviraNeural": "🇪🇸 Elvira (España)",
+            "es-MX-DaliaNeural": "🇲🇽 Dalia (México)"
         }
         for v_id, v_lbl in voices.items():
             self.voice_combo.addItem(v_lbl, v_id)

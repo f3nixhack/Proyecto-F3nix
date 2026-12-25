@@ -13,6 +13,7 @@ from core.f3nix_rag import LocalRAG
 from core.instant_cache import InstantCache
 from core.fenix_reasoning import FenixReasoningEngine
 from core.task_manager import TaskManager
+from core.reminder_manager import ReminderManager
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +40,7 @@ class AIEngine:
         self.memory = memory or MemoryVault()
         self.rag = rag or LocalRAG()
         self.task_manager = task_manager or TaskManager()
+        self.reminder_manager = ReminderManager()
         self.reasoning = FenixReasoningEngine()
         self.session_file = "f3nix_session.json"
         self.max_history_turns = 10
@@ -656,6 +658,186 @@ class AIEngine:
             is_friend=True
         )
 
+    def _quick_groq_or_local(self, system_prompt: str, user_content: str, max_tokens: int = 350, temperature: float = 0.3) -> Optional[str]:
+        """Helper ultrarrápido (<500ms) con failover entre Qwen 27B / GPT-OSS 20B / 120B y fallback Ollama."""
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_content}
+        ]
+        if self.is_hybrid_active():
+            for cand in [
+                self.groq_models.get("code", "qwen/qwen3.8-27b"),
+                self.groq_models.get("fast", "openai/gpt-oss-20b"),
+                self.groq_models.get("deep", "openai/gpt-oss-120b")
+            ]:
+                try:
+                    res = self._groq_single_call(
+                        model=cand,
+                        messages=messages,
+                        max_tokens=max_tokens,
+                        temperature=temperature,
+                        reasoning_effort="low" if "gpt-oss" in cand.lower() else None,
+                        timeout=8.0
+                    )
+                    if res and not self._is_generic_refusal(res):
+                        return res
+                except Exception:
+                    continue
+        # Fallback local en Ollama si estamos offline o Solo Local
+        if self.is_server_online():
+            try:
+                payload = {
+                    "model": self.current_model,
+                    "messages": messages,
+                    "stream": False,
+                    "keep_alive": "60m",
+                    "options": {"temperature": temperature, "num_predict": max_tokens, "num_ctx": 1024}
+                }
+                r = self._http.post(f"{self.base_url}/api/chat", json=payload, timeout=30)
+                if r.status_code == 200:
+                    raw = r.json().get("message", {}).get("content", "")
+                    clean = re.sub(r'<think>[\s\S]*?</think>', '', raw).strip()
+                    if clean:
+                        return clean
+            except Exception as e:
+                logger.warning(f"Fallback local falló en _quick_groq_or_local: {e}")
+        return None
+
+    def polish_dictated_text(self, raw_text: str) -> str:
+        """
+        Dictado Inteligente estilo Wispr Flow (Ctrl+Alt+D):
+        Limpia muletillas, corrige ortografía/puntuación y soporta prefijos rápidos
+        ('en inglés:', 'formal:', 'correo:').
+        """
+        clean_raw = (raw_text or "").strip()
+        if not clean_raw:
+            return ""
+
+        lower = clean_raw.lower()
+        if any(lower.startswith(p) for p in ["en inglés", "en ingles", "traduce al inglés", "traduce al ingles"]):
+            body = re.sub(r'^(?:en\s+ingl[eé]s|traduce\s+al\s+ingl[eé]s)\s*[:,.-]?\s*', '', clean_raw, flags=re.IGNORECASE).strip()
+            sys_p = (
+                "Translate the dictated Spanish text into natural, fluent, well-punctuated English. "
+                "Output ONLY the final translated text without quotes, labels, or explanations."
+            )
+            target = body or clean_raw
+        elif any(lower.startswith(p) for p in ["formal", "correo", "email", "mail"]):
+            body = re.sub(r'^(?:formal|correo|e?mail)\s*[:,.-]?\s*', '', clean_raw, flags=re.IGNORECASE).strip()
+            sys_p = (
+                "Reescribe el siguiente texto dictado por voz en español profesional, claro, cordial y bien puntuado, "
+                "listo para enviar por correo o mensaje formal. Devuelve ÚNICAMENTE el texto final sin comillas ni preámbulos."
+            )
+            target = body or clean_raw
+        else:
+            sys_p = (
+                "Eres un corrector invisible de dictado por voz en español.\n"
+                "Limpia muletillas ('eh', 'este', 'emmm', 'o sea'), corrige puntuación, tildes y mayúsculas, "
+                "manteniendo exactamente la intención, el tono y el contenido del hablante.\n"
+                "REGLA ABSOLUTA: Devuelve ÚNICAMENTE el texto final corregido, sin comillas envolventes ni comentarios."
+            )
+            target = clean_raw
+
+        polished = self._quick_groq_or_local(sys_p, target, max_tokens=320, temperature=0.2)
+        if polished:
+            polished = polished.strip().strip('"').strip("«»").strip()
+            if polished:
+                self._log_activity("Dictado Inteligente", "Texto pulido", polished[:60])
+                return polished
+
+        # Fallback seguro: capitalizar primera letra
+        return clean_raw[0].upper() + clean_raw[1:] if len(clean_raw) > 1 else clean_raw.upper()
+
+    def analyze_snipped_ocr(self, ocr_text: str, user_instruction: str = "") -> str:
+        """
+        Analiza en < 1.5s el texto extraído por OCR (winocr) de un recorte de pantalla (Ctrl+Alt+R).
+        Detecta automáticamente si es código/error, texto en otro idioma, tabla o nota.
+        """
+        clean_ocr = (ocr_text or "").strip()
+        if not clean_ocr:
+            return "No se detectó texto legible en el área recortada."
+
+        salutation = self.memory.get_salutation()
+        instruction = (user_instruction or "").strip()
+        sys_p = (
+            f"Eres F3NIX, asistente de escritorio de {salutation}.\n"
+            "El usuario recortó una región de su pantalla y se extrajo su texto con OCR.\n"
+            "Responde en español, directo al grano y práctico:\n"
+            "- Si ves un error o stacktrace de código: explica la causa raíz y da la solución exacta.\n"
+            "- Si es texto en inglés u otro idioma: tradúcelo y resúmelo brevemente.\n"
+            "- Si son datos, números o una tabla: extrae la conclusión clave.\n"
+            "- Si el usuario agregó una instrucción específica, cúmplela prioritariamente."
+        )
+        user_msg = (
+            f"[TEXTO RECORTADO DE PANTALLA (OCR)]:\n```\n{clean_ocr[:3500]}\n```\n"
+            + (f"\n[INSTRUCCIÓN DEL USUARIO]: {instruction}" if instruction else "\nAnaliza, explica o resuelve lo que aparece en este recorte.")
+        )
+        ans = self._quick_groq_or_local(sys_p, user_msg, max_tokens=650, temperature=0.35)
+        if ans:
+            self._log_activity("Recorte IA (OCR)", "Análisis completado", f"{len(clean_ocr)} chars OCR -> {len(ans)} chars")
+            return ans
+        return f"Texto detectado en el recorte:\n{clean_ocr[:800]}"
+
+    def summarize_call_session(self, call_turns: List[Dict[str, str]]) -> Dict[str, Any]:
+        """
+        Acta Automática al colgar la llamada:
+        Genera un resumen ejecutivo, guarda las conclusiones clave en MemoryVault
+        y agrega automáticamente las tareas/pendientes detectados a TaskManager.
+        """
+        user_turns = [t for t in (call_turns or []) if t.get("role") == "user" and t.get("text", "").strip()]
+        if len(user_turns) < 2:
+            return {"saved": False, "summary": "", "tasks_added": []}
+
+        transcript_lines = []
+        for t in call_turns[-20:]:
+            who = "Usuario" if t.get("role") == "user" else "F3NIX"
+            txt = (t.get("text") or "").strip()
+            if txt:
+                transcript_lines.append(f"{who}: {txt}")
+        transcript = "\n".join(transcript_lines)[:3500]
+
+        sys_p = (
+            "Analiza la siguiente transcripción de una llamada telefónica con F3NIX y devuelve ÚNICAMENTE un JSON válido "
+            "(sin bloques markdown) con este esquema exacto:\n"
+            "{\"summary\": \"resumen de 1 a 2 frases con las decisiones o conclusiones clave\", "
+            "\"tasks\": [\"tarea pendiente concreta 1\", \"tarea 2\"]}\n"
+            "Si el usuario no mencionó pendientes accionables, devuelve \"tasks\": []."
+        )
+        raw_json = self._quick_groq_or_local(sys_p, transcript, max_tokens=320, temperature=0.2)
+        summary_text = ""
+        tasks_list: List[str] = []
+
+        if raw_json:
+            try:
+                # Extraer primer objeto JSON válido si vino con texto extra
+                m = re.search(r'\{[\s\S]*\}', raw_json)
+                parsed = json.loads(m.group(0) if m else raw_json)
+                summary_text = str(parsed.get("summary", "")).strip()
+                raw_tasks = parsed.get("tasks", [])
+                if isinstance(raw_tasks, list):
+                    tasks_list = [str(x).strip() for x in raw_tasks if str(x).strip()][:5]
+            except Exception as e:
+                logger.warning(f"No se pudo parsear JSON de acta de llamada: {e}")
+                summary_text = raw_json[:220].strip()
+
+        if not summary_text:
+            summary_text = f"Llamada de {len(user_turns)} turnos sobre: {user_turns[-1]['text'][:100]}"
+
+        # Persistir en Bóveda de Memoria y TaskManager
+        if self.memory:
+            self.memory.add_fact(f"📞 Acta de llamada: {summary_text[:200]}")
+        added_tasks = []
+        if self.task_manager and tasks_list:
+            for tk in tasks_list:
+                self.task_manager.add_task(f"📞 {tk}")
+                added_tasks.append(tk)
+
+        self._log_activity("Acta de Llamada", "Resumen y tareas guardadas", f"{len(added_tasks)} tareas extraídas")
+        return {
+            "saved": True,
+            "summary": summary_text,
+            "tasks_added": added_tasks
+        }
+
     def is_server_online(self, force_refresh: bool = False) -> bool:
         """Verifica si Ollama está en ejecución con caché de 15s y sesión HTTP persistente."""
         now = time.time()
@@ -837,6 +1019,42 @@ class AIEngine:
         Intercepta comandos directos del sistema F3NIX (memoria, telemetría, hora, apps, temporizadores).
         """
         p_lower = prompt.lower().strip()
+
+        # 0. Recordatorios Persistentes por Hora Exacta y Recurrentes ("acordame a las 18:30...", "todos los días a las 9...")
+        if hasattr(self, "reminder_manager") and self.reminder_manager:
+            if any(k in p_lower for k in ["qué recordatorios tengo", "que recordatorios tengo", "mis recordatorios", "lista de recordatorios", "ver recordatorios"]):
+                self._log_activity("Recordatorios", "Consulta de Agenda", "Listado de recordatorios activos")
+                return self.reminder_manager.format_list()
+
+            if any(k in p_lower for k in ["borra todos los recordatorios", "elimina todos los recordatorios", "cancela todos los recordatorios"]):
+                n_del = self.reminder_manager.clear_all_reminders()
+                self._log_activity("Recordatorios", "Limpieza de Agenda", f"{n_del} eliminados")
+                return f"Se eliminaron {n_del} recordatorios programados." if n_del else "No tenías recordatorios activos para borrar."
+
+            cancel_m = re.search(r'(?:cancela|borra|elimina)\s+(?:el\s+)?recordatorio\s+(?:de\s+)?(.+)', p_lower)
+            if cancel_m:
+                kw = cancel_m.group(1).strip(" .!¡¿?")
+                n_del = self.reminder_manager.cancel_matching(kw)
+                if n_del:
+                    self._log_activity("Recordatorios", "Cancelado", kw)
+                    return f"Recordatorio relacionado con «{kw}» cancelado."
+
+            parsed_rem = ReminderManager.parse_reminder_command(prompt)
+            if parsed_rem:
+                item = self.reminder_manager.add_reminder(
+                    label=parsed_rem["label"],
+                    hour=parsed_rem["hour"],
+                    minute=parsed_rem["minute"],
+                    tomorrow=parsed_rem["tomorrow"],
+                    recurrence=parsed_rem["recurrence"]
+                )
+                rec_txt = " todos los días" if item["recurrence"] == "daily" else ""
+                day_str = item["next_trigger_iso"][:10]
+                self._log_activity("Recordatorios", f"{item['hour']:02d}:{item['minute']:02d}{rec_txt}", item["label"])
+                return (
+                    f"⏰ Recordatorio persistente guardado para las {item['hour']:02d}:{item['minute']:02d}{rec_txt} "
+                    f"({day_str}): «{item['label']}». Sobrevive reinicios de Windows."
+                )
 
         # 1. Comandos de Memoria Persistente (Hermes Vault)
         # 1a. Guardar nuevo recuerdo: "recuerda que...", "guarda en tu memoria que..."

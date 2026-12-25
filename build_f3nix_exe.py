@@ -42,6 +42,12 @@ def build():
         "--hidden-import=sounddevice",
         "--hidden-import=numpy",
         "--hidden-import=requests",
+        "--hidden-import=winocr",
+        "--collect-all=winrt",
+        "--hidden-import=win32com.client",
+        "--hidden-import=win32clipboard",
+        "--hidden-import=win32con",
+        "--hidden-import=pythoncom",
         "--distpath=release"
     ]
 

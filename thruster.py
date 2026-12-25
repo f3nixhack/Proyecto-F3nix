@@ -24,6 +24,7 @@ from ui.quick_guide_dialog import QuickGuideDialog
 from ui.environment_doctor_dialog import EnvironmentDoctorDialog
 from ui.quick_launcher_bar import QuickLauncherBar
 from ui.call_dialog import F3nixCallDialog
+from ui.snip_overlay import ScreenSnipOverlay
 from core.environment_doctor import EnvironmentDoctor
 
 logging.basicConfig(
@@ -100,7 +101,8 @@ class ThrusterApp:
 
         self.speaker = VoiceSpeaker(
             voice=saved_voice,
-            rate=config.get("voice_rate", "+18%")
+            rate=config.get("voice_rate", "+18%"),
+            offline_only=local_only_mode
         )
 
         # 2. Inicializar Interfaz HUD
@@ -143,6 +145,8 @@ class ThrusterApp:
         self.listener.start_listening_signal.connect(self.on_start_listening)
         self.listener.stop_listening_signal.connect(self.on_stop_listening)
         self.listener.transcription_ready.connect(self.on_transcription_ready)
+        self.listener.dictation_ready.connect(self.on_dictation_ready)
+        self.listener.dictation_state_changed.connect(self.on_dictation_state_changed)
         self.listener.error_occurred.connect(self.on_listener_error)
 
         # Configurar interrupción y detección de voz para manos libres
@@ -227,18 +231,31 @@ class ThrusterApp:
         self.hud.trigger_screen_analysis_requested.connect(self.on_trigger_screen_analysis)
         self.hud.trigger_system_audio_summary_requested.connect(self.on_trigger_audio_summary)
         self.hud.trigger_selection_copilot_requested.connect(self.on_trigger_selection_copilot)
+        self.hud.trigger_smart_dictation_requested.connect(self.on_trigger_smart_dictation)
+        self.hud.trigger_snip_overlay_requested.connect(self.on_trigger_snip_overlay)
 
-        # 7. Inicializar Copiloto Flotante de Selección y Resumen de Audio
+        # 7. Inicializar Copiloto Flotante, Recorte IA (OCR) y Resumen de Reuniones/Videos
         self.copilot = SelectionCopilotWidget(ai_engine=self.ai)
-        self.audio_listener = SystemAudioListener(ai_engine=self.ai)
+        self.audio_listener = SystemAudioListener(
+            ai_engine=self.ai,
+            groq_api_key=groq_api_key if not local_only_mode else None,
+            task_manager=self.task_manager
+        )
+        self.snip_overlay = ScreenSnipOverlay()
+        self.snip_overlay.snip_completed.connect(self.on_snip_completed)
+        self.snip_overlay.snip_cancelled.connect(self.on_snip_cancelled)
+        self._prev_hands_free_before_call = None
 
         # Registrar atajos globales de teclado en Windows
         try:
             keyboard.add_hotkey("alt+f", lambda: self.hud.toggle_quick_launcher_requested.emit())
             keyboard.add_hotkey("ctrl+alt+s", lambda: self.hud.trigger_screen_analysis_requested.emit())
             keyboard.add_hotkey("ctrl+alt+c", lambda: self.hud.trigger_selection_copilot_requested.emit())
+            keyboard.add_hotkey("ctrl+alt+d", lambda: self.hud.trigger_smart_dictation_requested.emit())
+            keyboard.add_hotkey("ctrl+alt+r", lambda: self.hud.trigger_snip_overlay_requested.emit())
+            keyboard.add_hotkey("ctrl+alt+l", lambda: self.hud.open_call_dialog_requested.emit())
             keyboard.add_hotkey("esc", self.on_global_esc_pressed)
-            logger.info("Atajos globales Alt+F, Ctrl+Alt+S, Ctrl+Alt+C y Esc (Kill-Switch) registrados.")
+            logger.info("Atajos globales Alt+F, Ctrl+Alt+S/C/D/R/L y Esc (Kill-Switch) registrados.")
         except Exception as e:
             logger.warning(f"No se pudieron registrar algunos atajos globales: {e}")
 
@@ -356,19 +373,23 @@ class ThrusterApp:
         if hasattr(self, "studio") and self.studio:
             self.studio.log_activity("Sistema", "Modo Manos Libres", "Activado" if enabled else "Desactivado")
 
-    def open_call_dialog(self):
-        """Abre la interfaz de llamada telefónica interactiva en tiempo real (Voz a Voz)."""
+    def _emit_call_state(self, state: str):
+        """Actualiza de forma segura desde cualquier hilo el estado visual del diálogo de llamada."""
         if hasattr(self, "call_dialog") and self.call_dialog and self.call_dialog.isVisible():
-            self.call_dialog.activateWindow()
-            self.call_dialog.raise_()
+            self.call_dialog.call_state_changed.emit(state)
+
+    def open_call_dialog(self):
+        """Abre o cuelga la interfaz de llamada telefónica interactiva en tiempo real (Ctrl + Alt + L)."""
+        if hasattr(self, "call_dialog") and self.call_dialog and self.call_dialog.isVisible():
+            self.call_dialog.end_call()
             return
 
         current_tone = getattr(self.ai, "call_tone", "amigo")
-        hf_state = getattr(self.listener, "hands_free", True)
+        self._prev_hands_free_before_call = bool(getattr(self.listener, "hands_free", False))
         self.call_dialog = F3nixCallDialog(
             parent=None,
             current_tone=current_tone,
-            hands_free=hf_state
+            hands_free=True
         )
 
         # Ubicar la ventana en un lugar cómodo relativo al avatar
@@ -389,7 +410,7 @@ class ThrusterApp:
                 "QPushButton { background: #FFB703; color: #000000; border: 1px solid #FFA000; border-radius: 9px; font-size: 10px; font-weight: bold; padding: 0; }"
             )
 
-        # Asegurar manos libres para flujo telefónico natural
+        # Asegurar manos libres para flujo telefónico natural (se restaurará el estado previo al colgar)
         if not self.listener.hands_free:
             self.listener.set_hands_free(True)
             self.hud.hands_free_active = True
@@ -401,6 +422,7 @@ class ThrusterApp:
         self.call_dialog.tone_changed.connect(self.on_call_tone_changed)
         self.call_dialog.mute_toggled.connect(self.on_call_mute_toggled)
         self.call_dialog.barge_in_requested.connect(self.interrupt_ai)
+        self.call_dialog.manual_mic_toggled.connect(self.on_call_mic_button_clicked)
 
         self.call_dialog.show()
 
@@ -413,19 +435,48 @@ class ThrusterApp:
         else:
             greeting = f"¡Qué hacés, {user_name}! Acá estoy en llamada. ¿Qué onda tu día? Contame y lo charlamos relajados."
 
-        self.call_dialog.update_assistant_speech(greeting, is_final=True)
+        self.call_dialog.assistant_speech_received.emit(greeting, True)
         self.hud.subtitle_received.emit("Llamada F3NIX 📞", greeting)
         self.speaker.speak(
             greeting,
-            on_start=lambda: self.hud.state_changed.emit("speaking"),
-            on_finish=lambda: self.hud.state_changed.emit("idle")
+            on_start=lambda: (self.hud.state_changed.emit("speaking"), self._emit_call_state("speaking")),
+            on_finish=lambda: (self.hud.state_changed.emit("idle"), self._emit_call_state("listening"))
         )
         if hasattr(self, "studio") and self.studio:
             self.studio.log_activity("Llamada", f"Llamada Iniciada ({current_tone.upper()})", "Voz a voz interactivo con filtro anti-eco")
 
+    def on_call_mic_button_clicked(self):
+        """Botón verde 🎙️ de llamada: interrumpe si F3NIX habla, o inicia/detiene grabación manual PTT."""
+        if self._is_ai_busy or self.speaker.is_speaking:
+            self.interrupt_ai()
+            self._emit_call_state("listening")
+            return
+
+        is_rec = self.listener.toggle_manual_recording(dictation_mode=False)
+        if hasattr(self, "call_dialog") and self.call_dialog and self.call_dialog.isVisible():
+            self.call_dialog.set_manual_recording_visual(is_rec)
+        try:
+            from core.f3nix_tools import F3nixTools
+            F3nixTools.play_sound_chime("start" if is_rec else "stop")
+        except Exception:
+            pass
+
     def on_call_ended(self):
-        """Finaliza la llamada telefónica y restablece el estado."""
+        """Finaliza la llamada telefónica, restaura manos libres y genera Acta Automática en segundo plano."""
         self.speaker.stop()
+        # Cancelar grabación manual si el usuario colgó grabando
+        if getattr(self.listener, "_manual_recording_active", False):
+            self.listener._manual_recording_active = False
+            self.listener._dictation_mode_active = False
+            self.listener.is_recording = False
+
+        # Restaurar estado previo de Manos Libres
+        prev_hf = getattr(self, "_prev_hands_free_before_call", None)
+        if prev_hf is not None:
+            self.listener.set_hands_free(prev_hf)
+            self.hud.hands_free_active = prev_hf
+            self._prev_hands_free_before_call = None
+
         self.ai.set_friend_mode(False)
         self.hud.is_friend_mode = False
         if hasattr(self.hud, "friend_chat_btn"):
@@ -433,8 +484,36 @@ class ThrusterApp:
                 "QPushButton { background: rgba(255, 183, 3, 0.15); color: #FFB703; border: 1px solid rgba(255, 183, 3, 0.4); border-radius: 9px; font-size: 10px; padding: 0; }"
                 "QPushButton:hover { background: #FFB703; color: #000000; font-weight: bold; }"
             )
-        self.hud.set_state("idle")
-        self.hud.show_subtitle_message("Llamada", "Llamada finalizada. F3NIX en modo asistente estándar.")
+        self.hud.state_changed.emit("idle")
+
+        # Capturar historial de la llamada para Acta Automática (si hubo >= 2 turnos del usuario)
+        call_turns = []
+        if hasattr(self, "call_dialog") and self.call_dialog:
+            call_turns = list(getattr(self.call_dialog, "call_history", []))
+            self.call_dialog.call_history = []
+
+        user_turns_count = sum(1 for t in call_turns if t.get("role") == "user" and t.get("text", "").strip())
+        if user_turns_count >= 2:
+            self.hud.subtitle_received.emit("📞 Acta Automática", "Llamada finalizada. Guardando conclusiones y tareas...")
+
+            def _save_minutes_worker():
+                try:
+                    res = self.ai.summarize_call_session(call_turns)
+                    if res.get("saved"):
+                        n_tasks = len(res.get("tasks_added", []))
+                        self.hud.tasks_updated.emit(self.task_manager.get_all_tasks())
+                        summary_msg = res.get("summary", "")
+                        suffix = f" (+{n_tasks} tareas)" if n_tasks else ""
+                        self.hud.subtitle_received.emit("📞 Acta Guardada", f"{summary_msg}{suffix}")
+                        if hasattr(self, "studio") and self.studio:
+                            self.studio.append_chat_message("F3nix [Acta de Llamada]", f"{summary_msg}{suffix}")
+                except Exception as ex:
+                    logger.error(f"Error generando Acta de Llamada: {ex}")
+
+            threading.Thread(target=_save_minutes_worker, daemon=True).start()
+        else:
+            self.hud.subtitle_received.emit("Llamada", "Llamada finalizada. F3NIX en modo asistente estándar.")
+
         if hasattr(self, "studio") and self.studio:
             self.studio.log_activity("Llamada", "Llamada Finalizada", "Conexión telefónica cerrada")
 
@@ -449,12 +528,12 @@ class ThrusterApp:
         else:
             phrase = f"Modo colega amigo activado. Todo relax, confianza y humor."
         if hasattr(self, "call_dialog") and self.call_dialog and self.call_dialog.isVisible():
-            self.call_dialog.update_assistant_speech(phrase, is_final=True)
+            self.call_dialog.assistant_speech_received.emit(phrase, True)
         self.hud.subtitle_received.emit("Tono Llamada", phrase)
         self.speaker.speak(
             phrase,
-            on_start=lambda: self.hud.state_changed.emit("speaking"),
-            on_finish=lambda: self.hud.state_changed.emit("idle")
+            on_start=lambda: (self.hud.state_changed.emit("speaking"), self._emit_call_state("speaking")),
+            on_finish=lambda: (self.hud.state_changed.emit("idle"), self._emit_call_state("listening"))
         )
 
     def on_call_mute_toggled(self, is_muted: bool):
@@ -468,8 +547,9 @@ class ThrusterApp:
             self.open_call_dialog()
         else:
             if hasattr(self, "call_dialog") and self.call_dialog and self.call_dialog.isVisible():
-                self.call_dialog.close()
-            self.on_call_ended()
+                self.call_dialog.end_call()
+            else:
+                self.on_call_ended()
 
     def on_global_esc_pressed(self):
         """Atajo global Esc: interrumpe a F3NIX si está hablando o procesando."""
@@ -559,18 +639,108 @@ class ThrusterApp:
         except Exception as e:
             logger.error(f"Error activando Copiloto de Selección: {e}")
 
+    def on_trigger_smart_dictation(self):
+        """Dictado Inteligente Global estilo Wispr Flow (Ctrl + Alt + D): inicia o detiene y pega texto limpio."""
+        self.speaker.stop()
+        is_rec = self.listener.toggle_manual_recording(dictation_mode=True)
+        try:
+            from core.f3nix_tools import F3nixTools
+            F3nixTools.play_sound_chime("start" if is_rec else "stop")
+        except Exception:
+            pass
+
+    def on_dictation_state_changed(self, is_recording: bool):
+        """Actualiza el HUD al iniciar o detener el Dictado Inteligente Global."""
+        if is_recording:
+            self.hud.state_changed.emit("listening")
+            self.hud.subtitle_received.emit("✍️ Dictado (Ctrl+Alt+D)", "Escuchando... Presiona Ctrl+Alt+D al terminar para pegar.")
+        else:
+            self.hud.state_changed.emit("thinking")
+            self.hud.subtitle_received.emit("✍️ Dictado", "⚡ Limpiando muletillas y pegando en tu cursor...")
+
+    def on_dictation_ready(self, raw_text: str):
+        """Pule el texto dictado con Groq/Ollama y lo pega al instante en la app activa restaurando el portapapeles."""
+        def _dictation_worker():
+            try:
+                polished = self.ai.polish_dictated_text(raw_text)
+                if polished:
+                    from core.f3nix_tools import F3nixTools
+                    F3nixTools.paste_into_active_window(polished)
+                    self.hud.subtitle_received.emit("✍️ Pegado", polished)
+                    if hasattr(self, "studio") and self.studio:
+                        self.studio.append_chat_message("F3nix [Dictado]", polished)
+            except Exception as ex:
+                logger.error(f"Error en Dictado Inteligente: {ex}")
+                self.hud.subtitle_received.emit("✍️ Error", str(ex))
+            finally:
+                self.hud.state_changed.emit("idle")
+
+        threading.Thread(target=_dictation_worker, daemon=True).start()
+
+    def on_trigger_snip_overlay(self):
+        """Despliega el selector visual de recorte de pantalla + IA (Ctrl + Alt + R)."""
+        if self._is_ai_busy:
+            self.hud.subtitle_received.emit("F3nix", "Espera a que termine la consulta actual para recortar.")
+            return
+        self.snip_overlay.start_snip()
+
+    def on_snip_cancelled(self):
+        self.hud.state_changed.emit("idle")
+
+    def on_snip_completed(self, ocr_text: str, image_base64: str):
+        """Procesa un recorte de pantalla: OCR ultrarrápido (<1s con Groq) o fallback a Visión si no hay texto."""
+        if self._is_ai_busy:
+            return
+        self._is_ai_busy = True
+        self.hud.state_changed.emit("thinking")
+
+        def _snip_worker():
+            try:
+                clean_ocr = (ocr_text or "").strip()
+                if clean_ocr:
+                    self.hud.brain_badge_changed.emit("Groq ⚡ (OCR)")
+                    self.hud.subtitle_received.emit("✂️ Recorte IA", f"Texto extraído ({len(clean_ocr)} chars). Analizando...")
+                    reply = self.ai.analyze_snipped_ocr(clean_ocr)
+                    self.hud.subtitle_received.emit("✂️ Recorte IA", reply)
+                    if hasattr(self, "studio") and self.studio:
+                        self.studio.append_chat_message("Tú [Recorte OCR]", clean_ocr[:700])
+                        self.studio.append_chat_message("F3nix [Recorte IA]", reply)
+                    self.speaker.speak(
+                        reply,
+                        on_start=lambda: self.hud.state_changed.emit("speaking"),
+                        on_finish=lambda: self.hud.state_changed.emit("idle")
+                    )
+                else:
+                    self.hud.brain_badge_changed.emit("Visión 👁️")
+                    self.hud.subtitle_received.emit("✂️ Recorte IA", "Sin texto OCR; analizando imagen con Visión...")
+                    self._process_streaming_turn(
+                        "Analiza y explica de forma clara y directa lo que aparece en este recorte de pantalla.",
+                        image_base64=image_base64
+                    )
+            except Exception as ex:
+                logger.error(f"Error analizando recorte de pantalla: {ex}")
+                self.hud.subtitle_received.emit("✂️ Error", str(ex))
+                self.hud.state_changed.emit("idle")
+            finally:
+                self._is_ai_busy = False
+
+        threading.Thread(target=_snip_worker, daemon=True).start()
+
     def on_trigger_audio_summary(self):
-        """Inicia o detiene la captura y resumen de audio del sistema (Videos / Reuniones)."""
+        """Inicia o detiene la captura libre y resumen de reuniones/videos (hasta 15 min) con Groq Whisper y auto-tareas."""
         if self.audio_listener.is_recording:
             self.audio_listener.stop()
-            self.hud.subtitle_received.emit("F3nix", "Procesando audio capturado...")
+            self.hud.subtitle_received.emit("F3nix", "⚡ Deteniendo grabación y transcribiendo con Whisper...")
             return
 
         self.hud.state_changed.emit("listening")
-        self.hud.subtitle_received.emit("F3nix", "🎧 Escuchando audio del sistema (20s)... Toca 🎧 para detener antes.")
+        self.hud.subtitle_received.emit("F3nix", "🎧 Grabando reunión/video (hasta 15m)... Tocá 🎧 de nuevo para detener y resumir.")
 
         def on_status(msg):
             self.hud.subtitle_received.emit("F3nix", msg)
+
+        def on_tasks_added(tasks_list):
+            self.hud.tasks_updated.emit(self.task_manager.get_all_tasks())
 
         def on_summary_ready(summary):
             self.hud.subtitle_received.emit("F3nix", summary)
@@ -586,10 +756,11 @@ class ThrusterApp:
             self.hud.state_changed.emit("idle")
 
         self.audio_listener.start_listen_and_summarize(
-            duration=20,
+            duration=900,
             on_status=on_status,
             on_summary_ready=on_summary_ready,
-            on_finish=on_finish
+            on_finish=on_finish,
+            on_tasks_added=on_tasks_added
         )
 
     def on_turbo_mode_changed(self, enabled: bool):
@@ -612,19 +783,22 @@ class ThrusterApp:
             self.studio.btn_turbo_toggle.blockSignals(False)
 
     def on_local_only_mode_changed(self, local_only: bool):
-        """Sincroniza el switch ⚡ Híbrido Groq vs 🔒 Solo Local (100% Ollama) en todo F3NIX."""
+        """Sincroniza el switch ⚡ Híbrido Groq vs 🔒 Solo Local (100% Ollama + Voz SAPI5 offline) en todo F3NIX."""
         local_only = bool(local_only)
         self.ai.set_local_only_mode(local_only)
         self.council.set_local_only_mode(local_only)
+        self.speaker.set_offline_only(local_only)
         self.hud.local_only_mode = local_only
 
-        # Sincronizar Groq Whisper del listener con privacidad
+        # Sincronizar Groq Whisper del listener y del resumidor con privacidad
         if hasattr(self, "listener") and self.listener:
             if local_only:
                 self.listener.groq_whisper_enabled = False
             else:
                 self.listener.groq_api_key = getattr(self, "_groq_api_key", None)
                 self.listener.groq_whisper_enabled = bool(self.listener.groq_api_key and self.config.get("groq_whisper", True))
+        if hasattr(self, "audio_listener") and self.audio_listener:
+            self.audio_listener.groq_api_key = None if local_only else getattr(self, "_groq_api_key", None)
 
         if hasattr(self, "studio") and self.studio:
             self.studio.set_local_only_ui_state(local_only, emit_signal=False)
@@ -727,6 +901,8 @@ class ThrusterApp:
             voice_id
         )
         voice_names = {
+            "es-AR-TomasNeural": "Tomás de Argentina",
+            "es-AR-ElenaNeural": "Elena de Argentina",
             "es-MX-JorgeNeural": "Jorge de México",
             "es-ES-AlvaroNeural": "Álvaro de España",
             "es-ES-ElviraNeural": "Elvira de España",
@@ -774,6 +950,39 @@ class ThrusterApp:
             )
         except Exception as e:
             logger.error(f"Error en on_timer_finished: {e}")
+
+    def on_reminder_triggered(self, item: Dict[str, Any]):
+        """Dispara alarma visual, notificación y voz cuando vence un recordatorio persistente."""
+        try:
+            label = (item.get("label") or "Recordatorio programado").strip()
+            hour = item.get("hour", 0)
+            minute = item.get("minute", 0)
+            logger.info(f"Recordatorio disparado ({hour:02d}:{minute:02d}): {label}")
+            self.hud.state_changed.emit("alarm")
+
+            user_name = self._get_user_name()
+            salutation = self._get_salutation()
+            if any(k in label.lower() for k in ["briefing", "reporte del día", "reporte del dia", "mi reporte"]):
+                from core.f3nix_tools import F3nixTools
+                speech_text = F3nixTools.generate_executive_briefing(
+                    user_name=user_name,
+                    salutation=salutation,
+                    task_manager=self.task_manager
+                )
+            else:
+                speech_text = f"¡Recordatorio de las {hour:02d}:{minute:02d}, {user_name}! {label}"
+
+            self.hud.subtitle_received.emit("⏰ RECORDATORIO", speech_text)
+            if hasattr(self, "studio") and self.studio:
+                self.studio.append_chat_message("⏰ Recordatorio F3NIX", speech_text)
+                self.studio.log_activity("Recordatorios", f"Alarma {hour:02d}:{minute:02d}", label)
+            self.speaker.speak(
+                speech_text,
+                on_start=lambda: self.hud.state_changed.emit("alarm"),
+                on_finish=lambda: self.hud.state_changed.emit("idle")
+            )
+        except Exception as e:
+            logger.error(f"Error en on_reminder_triggered: {e}")
 
     def open_command_deck(self):
         """Abre el panel de control y casos de uso rápidos."""
@@ -913,7 +1122,7 @@ class ThrusterApp:
         self.hud.subtitle_received.emit("Tú", clean_text)
         self.studio.append_chat_message("Tú", clean_text)
         if hasattr(self, "call_dialog") and self.call_dialog and self.call_dialog.isVisible():
-            self.call_dialog.update_user_speech(clean_text)
+            self.call_dialog.user_speech_received.emit(clean_text)
 
         # Si ya hay una consulta en proceso, notificar y no saturar CPU con hilos paralelos
         if self._is_ai_busy:
@@ -1059,14 +1268,14 @@ class ThrusterApp:
                     sender_title = "F3nix Amigo ☕" if is_friend else "F3nix"
                     self.hud.subtitle_received.emit(sender_title, full_reply)
                     if hasattr(self, "call_dialog") and self.call_dialog and self.call_dialog.isVisible():
-                        self.call_dialog.update_assistant_speech(full_reply, is_final=False)
+                        self.call_dialog.assistant_speech_received.emit(full_reply, False)
                 elif c_type == "sentence":
                     sentence_text = chunk.get("content", "")
                     if sentence_text and not is_friend:
                         sentence_queue.put(sentence_text)
                 elif c_type == "plan_steps":
                     steps = chunk.get("steps", [])
-                    self.hud.update_tasks(self.task_manager.get_all_tasks())
+                    self.hud.tasks_updated.emit(self.task_manager.get_all_tasks())
                     self.hud.subtitle_received.emit("F3nix Planificador", f"🎯 {len(steps)} tareas cargadas en tu lista.")
                 elif c_type == "auto_memory":
                     fact = chunk.get("fact", "")
@@ -1083,7 +1292,7 @@ class ThrusterApp:
             sender_title = "F3nix Amigo ☕" if is_friend else "F3nix"
             self.studio.append_chat_message(sender_title, full_reply)
             if hasattr(self, "call_dialog") and self.call_dialog and self.call_dialog.isVisible():
-                self.call_dialog.update_assistant_speech(full_reply, is_final=True)
+                self.call_dialog.assistant_speech_received.emit(full_reply, True)
 
             if is_friend and not getattr(self, "_cancel_requested", False):
                 # En modo llamada: sintetizar y reproducir toda la respuesta continua sin cortes ni pausas
@@ -1091,14 +1300,18 @@ class ThrusterApp:
                 if not is_muted:
                     self.speaker.speak(
                         full_reply,
-                        on_start=lambda: self.hud.state_changed.emit("speaking"),
-                        on_finish=lambda: self.hud.state_changed.emit("idle")
+                        on_start=lambda: (self.hud.state_changed.emit("speaking"), self._emit_call_state("speaking")),
+                        on_finish=lambda: (self.hud.state_changed.emit("idle"), self._emit_call_state("listening"))
                     )
+                else:
+                    self._emit_call_state("listening")
 
     def start(self):
-        """Arranca el HUD y el escuchador PTT con auto-arranque silencioso de Ollama y saludo de bienvenida."""
+        """Arranca el HUD, el escuchador PTT y el planificador persistente de recordatorios."""
         self.hud.show()
         self.listener.start()
+        if hasattr(self.ai, "reminder_manager") and self.ai.reminder_manager:
+            self.ai.reminder_manager.start(self.on_reminder_triggered)
 
         if not EnvironmentDoctor.is_ollama_running():
             self.hud.subtitle_received.emit("F3NIX", "Iniciando servicio de IA local en segundo plano...")
@@ -1136,6 +1349,8 @@ class ThrusterApp:
                 pass
         self.listener.stop()
         self.speaker.stop()
+        if hasattr(self.ai, "reminder_manager") and self.ai.reminder_manager:
+            self.ai.reminder_manager.stop()
         try:
             self.hud.hide()
             self.studio.hide()

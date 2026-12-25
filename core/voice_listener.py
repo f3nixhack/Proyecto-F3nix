@@ -22,6 +22,8 @@ class VoiceListener(QObject):
     start_listening_signal = pyqtSignal()
     stop_listening_signal = pyqtSignal()
     transcription_ready = pyqtSignal(str)
+    dictation_ready = pyqtSignal(str)
+    dictation_state_changed = pyqtSignal(bool)
     error_occurred = pyqtSignal(str)
     hands_free_changed = pyqtSignal(bool)
 
@@ -48,6 +50,8 @@ class VoiceListener(QObject):
 
         self.recognizer = sr.Recognizer()
         self.is_recording = False
+        self._manual_recording_active = False
+        self._dictation_mode_active = False
         self._running = False
         self._audio_frames = []
         self._thread: Optional[threading.Thread] = None
@@ -224,6 +228,13 @@ class VoiceListener(QObject):
                     data = stream.read(self.chunk_size, exception_on_overflow=False)
                     rms = self._calc_rms(data)
 
+                    # No interferir si hay grabación manual (botón 🎙️ de llamada o dictado Ctrl+Alt+D)
+                    if getattr(self, "_manual_recording_active", False):
+                        is_speaking_now = False
+                        speaking_frames = []
+                        time.sleep(0.05)
+                        continue
+
                     # Si el asistente está hablando por los altavoces de la PC:
                     # Ignorar entrada de micrófono para evitar que el sonido de los altavoces corte la reproducción
                     if self.is_speaking_checker and self.is_speaking_checker():
@@ -313,7 +324,30 @@ class VoiceListener(QObject):
 
             time.sleep(0.02)
 
-    def _start_recording(self):
+    def toggle_manual_recording(self, dictation_mode: bool = False) -> bool:
+        """
+        Alterna grabación manual (sin mantener tecla):
+          - dictation_mode=True: Dictado Inteligente Global (Ctrl+Alt+D) -> emite dictation_ready
+          - dictation_mode=False: Grabación PTT manual desde botón 🎙️ en llamada -> emite transcription_ready
+        Retorna True si comenzó a grabar, False si detuvo y envió a transcribir.
+        """
+        if self.is_recording and self._manual_recording_active:
+            was_dictation = self._dictation_mode_active
+            self._manual_recording_active = False
+            self._dictation_mode_active = False
+            if was_dictation:
+                self.dictation_state_changed.emit(False)
+            self._stop_recording_and_process(is_dictation=was_dictation)
+            return False
+        else:
+            self._manual_recording_active = True
+            self._dictation_mode_active = bool(dictation_mode)
+            if dictation_mode:
+                self.dictation_state_changed.emit(True)
+            self._start_recording(is_dictation=dictation_mode)
+            return True
+
+    def _start_recording(self, is_dictation: bool = False):
         """Comienza a capturar audio del micrófono."""
         if self.is_recording:
             return
@@ -321,12 +355,13 @@ class VoiceListener(QObject):
         self.is_recording = True
         self._audio_frames = []
 
-        self.start_listening_signal.emit()
-        if self.on_start_listening:
-            try:
-                self.on_start_listening()
-            except Exception as e:
-                logger.error(f"Error en callback on_start_listening: {e}")
+        if not is_dictation:
+            self.start_listening_signal.emit()
+            if self.on_start_listening:
+                try:
+                    self.on_start_listening()
+                except Exception as e:
+                    logger.error(f"Error en callback on_start_listening: {e}")
 
         # Iniciar hilo de captura de buffers de audio
         threading.Thread(target=self._record_audio_worker, daemon=True).start()
@@ -363,22 +398,23 @@ class VoiceListener(QObject):
                 except Exception:
                     pass
 
-    def _stop_recording_and_process(self):
+    def _stop_recording_and_process(self, is_dictation: bool = False):
         """Detiene la grabación y envía el audio a transcribir."""
         if not self.is_recording:
             return
 
         self.is_recording = False
 
-        self.stop_listening_signal.emit()
-        if self.on_stop_listening:
-            try:
-                self.on_stop_listening()
-            except Exception as e:
-                logger.error(f"Error en callback on_stop_listening: {e}")
+        if not is_dictation:
+            self.stop_listening_signal.emit()
+            if self.on_stop_listening:
+                try:
+                    self.on_stop_listening()
+                except Exception as e:
+                    logger.error(f"Error en callback on_stop_listening: {e}")
 
         # Transcribir en un hilo para no bloquear la UI
-        threading.Thread(target=self._transcribe_worker, args=(list(self._audio_frames),), daemon=True).start()
+        threading.Thread(target=self._transcribe_worker, args=(list(self._audio_frames), is_dictation), daemon=True).start()
 
     def _transcribe_groq_whisper(self, raw_audio_bytes: bytes) -> Optional[str]:
         """Transcribe audio en ultra-alta velocidad (< 400ms) usando Groq Whisper-Large-v3-Turbo."""
@@ -412,7 +448,7 @@ class VoiceListener(QObject):
             logger.warning(f"Groq Whisper falló o agotó tiempo, pasando a Google STT fallback: {e}")
         return None
 
-    def _transcribe_worker(self, frames):
+    def _transcribe_worker(self, frames, is_dictation: bool = False):
         """Convierte los frames de audio grabados a texto (Groq Whisper con fallback Google)."""
         if not frames or len(frames) < 8:  # Menos de ~0.4 seg
             # Notificar para que el HUD regrese a 'idle' sin quedarse congelado en 'thinking'
@@ -447,9 +483,12 @@ class VoiceListener(QObject):
                 logger.error(f"Error procesando transcripción: {e}")
                 return
 
-        logger.info(f"Texto reconocido final: {text}")
+        logger.info(f"Texto reconocido final (dictation={is_dictation}): {text}")
         stripped = (text or "").strip()
         if stripped:
+            if is_dictation:
+                self.dictation_ready.emit(stripped)
+                return
             if self.is_echo(stripped):
                 logger.info(f"[Anti-Echo] Descartada transcripción por eco acústico del parlante: '{stripped}'")
                 self.error_occurred.emit("")

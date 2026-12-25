@@ -101,7 +101,10 @@ class FloatingAvatar(QWidget):
     trigger_screen_analysis_requested = pyqtSignal()
     trigger_system_audio_summary_requested = pyqtSignal()
     trigger_selection_copilot_requested = pyqtSignal()
+    trigger_smart_dictation_requested = pyqtSignal()
+    trigger_snip_overlay_requested = pyqtSignal()
     brain_badge_changed = pyqtSignal(str)
+    tasks_updated = pyqtSignal(list)
     task_added = pyqtSignal(str)
     task_toggled = pyqtSignal(str)
     task_deleted = pyqtSignal(str)
@@ -156,6 +159,7 @@ class FloatingAvatar(QWidget):
         self.state_changed.connect(self.set_state)
         self.subtitle_received.connect(self.show_subtitle_message)
         self.brain_badge_changed.connect(self.set_brain_badge)
+        self.tasks_updated.connect(self.update_tasks)
 
         # Timer para animación de respiración / brillo (pulsing glow)
         self.glow_timer = QTimer(self)
@@ -245,7 +249,7 @@ class FloatingAvatar(QWidget):
         # Botón de Resumen de Audio (Videos/Reuniones)
         self.audio_summary_btn = QPushButton("🎧")
         self.audio_summary_btn.setFixedSize(18, 18)
-        self.audio_summary_btn.setToolTip("Resumir audio del sistema (Videos / Reuniones)")
+        self.audio_summary_btn.setToolTip("Resumir reunión/video (clic iniciar / clic detener, hasta 15m)")
         self.audio_summary_btn.setStyleSheet(
             "QPushButton { background: rgba(0, 229, 255, 0.15); color: #00E5FF; border: 1px solid rgba(0, 229, 255, 0.4); border-radius: 9px; font-size: 10px; padding: 0; }"
             "QPushButton:hover { background: #00E5FF; color: #000000; }"
@@ -300,14 +304,14 @@ class FloatingAvatar(QWidget):
 
         self.hints_list = [
             "Mantén F12 para hablar",
-            "💡 Clic en [☕] para Llamada Voz a Voz",
+            "💡 Ctrl+Alt+D: Dictado Inteligente en cualquier app",
+            "💡 Ctrl+Alt+R: Recorte Rápido de Pantalla + IA",
+            "💡 Ctrl+Alt+L: Llamada Voz a Voz con Acta automática",
+            "💡 Di 'Acordame a las 18:30...' para recordatorios",
+            "💡 Clic en [🎧] para resumir reuniones (hasta 15m)",
             "💡 Doble clic en el avatar para F3NIX Studio",
-            "💡 Clic en [🏛️] para Mesa Redonda y Studio",
-            "💡 Clic en [✕] para cerrar F3NIX",
-            "💡 Clic derecho para ajustes y Modo Local 🔒",
-            "💡 Clic en [🔮] para Modo Mini-Orbe Zen",
+            "💡 Clic derecho para voces 🇦🇷 y Modo Solo Local 🔒",
             "💡 Di 'Dame mi reporte' para tu briefing",
-            "💡 Di 'Qué ventana tengo abierta'",
             "💡 Di 'Historial de portapapeles'"
         ]
         self.current_hint_idx = 0
@@ -748,7 +752,9 @@ class FloatingAvatar(QWidget):
 
         # F3NIX Studio (Hermes Desktop Workspace)
         studio_act = menu.addAction("🏛️ Abrir F3NIX Studio / Mesa Redonda")
-        call_act = menu.addAction("📞 Llamada Telefónica con F3NIX (Voz a Voz)")
+        call_act = menu.addAction("📞 Llamada Telefónica con F3NIX (Ctrl + Alt + L)")
+        dictation_act = menu.addAction("✍️ Dictado Inteligente Global (Ctrl + Alt + D)")
+        snip_act = menu.addAction("✂️ Recorte Rápido de Pantalla + IA (Ctrl + Alt + R)")
         friend_act = menu.addAction("☕ Modo Charla Amigo: ACTIVO (Relajado & Humor)" if getattr(self, "is_friend_mode", False) else "☕ Activar Modo Charla Amigo (Relajado & Humor)")
         launcher_act = menu.addAction("🔍 Barra Rápida Global (Alt + F)")
         mini_act = menu.addAction("🔮 Modo Mini-Orbe Zen" if not getattr(self, "is_mini_mode", False) else "🔮 Expandir HUD Completo")
@@ -798,10 +804,12 @@ class FloatingAvatar(QWidget):
         voice_menu.setStyleSheet(menu.styleSheet())
         voice_actions = {}
         voices_catalog = {
-            "es-MX-JorgeNeural": "Jorge (México - Masculino)",
-            "es-ES-AlvaroNeural": "Álvaro (España - Masculino)",
-            "es-ES-ElviraNeural": "Elvira (España - Femenino)",
-            "es-MX-DaliaNeural": "Dalia (México - Femenino)"
+            "es-AR-TomasNeural": "🇦🇷 Tomás (Argentina - Masculino)",
+            "es-AR-ElenaNeural": "🇦🇷 Elena (Argentina - Femenino)",
+            "es-MX-JorgeNeural": "🇲🇽 Jorge (México - Masculino)",
+            "es-ES-AlvaroNeural": "🇪🇸 Álvaro (España - Masculino)",
+            "es-ES-ElviraNeural": "🇪🇸 Elvira (España - Femenino)",
+            "es-MX-DaliaNeural": "🇲🇽 Dalia (México - Femenino)"
         }
         for v_id, v_label in voices_catalog.items():
             disp = f"✓  {v_label}" if v_id == self.current_voice else f"    {v_label}"
@@ -868,6 +876,10 @@ class FloatingAvatar(QWidget):
             self.toggle_studio_requested.emit()
         elif action == call_act:
             self.open_call_dialog_requested.emit()
+        elif action == dictation_act:
+            self.trigger_smart_dictation_requested.emit()
+        elif action == snip_act:
+            self.trigger_snip_overlay_requested.emit()
         elif action == friend_act:
             self.toggle_friend_mode()
         elif action == mini_act:

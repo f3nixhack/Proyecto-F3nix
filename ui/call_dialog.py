@@ -188,6 +188,12 @@ class F3nixCallDialog(QDialog):
     tone_changed = pyqtSignal(str)
     mute_toggled = pyqtSignal(bool)
     barge_in_requested = pyqtSignal()
+    manual_mic_toggled = pyqtSignal()
+
+    # Señales thread-safe internas para actualizar la GUI desde hilos de IA/TTS
+    user_speech_received = pyqtSignal(str)
+    assistant_speech_received = pyqtSignal(str, bool)
+    call_state_changed = pyqtSignal(str)
 
     def __init__(self, parent=None, current_tone: str = "amigo", hands_free: bool = True):
         super().__init__(parent)
@@ -202,11 +208,18 @@ class F3nixCallDialog(QDialog):
         self.current_tone = current_tone if current_tone in TONE_INFO else "amigo"
         self.hands_free = hands_free
         self.is_muted = False
+        self.is_manual_recording = False
+        self.call_history = []  # Historial de turnos para el Acta Automática al colgar
         self.call_start_time = time.time()
         self.drag_position = QPoint()
 
         # Configurar UI
         self._init_ui()
+
+        # Conectar señales thread-safe al hilo principal de Qt
+        self.user_speech_received.connect(self.update_user_speech)
+        self.assistant_speech_received.connect(self.update_assistant_speech)
+        self.call_state_changed.connect(self.apply_call_state)
 
         # Timer de duración de llamada (1s)
         self.call_timer = QTimer(self)
@@ -556,8 +569,59 @@ class F3nixCallDialog(QDialog):
         self.barge_in_requested.emit()
 
     def _on_mic_button_clicked(self):
-        """Dispara barge-in o solicita hablar."""
-        self.barge_in_requested.emit()
+        """Interrumpe si F3NIX habla, o inicia/detiene grabación manual PTT si está en espera."""
+        self.manual_mic_toggled.emit()
+
+    def set_manual_recording_visual(self, is_recording: bool):
+        """Actualiza el aspecto visual del botón central 🎙️ durante grabación manual."""
+        self.is_manual_recording = bool(is_recording)
+        if self.is_manual_recording:
+            self.mic_btn.setText("⏹️")
+            self.mic_btn.setToolTip("Detener grabación y enviar")
+            self.mic_btn.setStyleSheet("""
+                QPushButton {
+                    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #EF4444, stop:1 #DC2626);
+                    color: #FFFFFF;
+                    border: 2px solid #FCA5A5;
+                    border-radius: 31px;
+                    font-size: 22px;
+                }
+            """)
+            self.status_subtitle.setText("🔴 Grabando tu voz... (Tocá ⏹️ para enviar)")
+            self.status_subtitle.setStyleSheet("color: #EF4444; font-size: 12px; font-weight: 700;")
+            self.call_avatar.set_call_state("listening")
+        else:
+            self.mic_btn.setText("🎙️")
+            self.mic_btn.setToolTip("Hablar manualmente / Interrumpir (Barge-in)")
+            self.mic_btn.setStyleSheet("""
+                QPushButton {
+                    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #10B981, stop:1 #059669);
+                    color: #FFFFFF;
+                    border: 2px solid rgba(255, 255, 255, 0.4);
+                    border-radius: 31px;
+                    font-size: 24px;
+                }
+                QPushButton:hover {
+                    background: #34D399;
+                    border-color: #FFFFFF;
+                }
+            """)
+
+    def apply_call_state(self, state: str):
+        """Sincroniza el estado visual real de la llamada (speaking / listening / thinking / idle)."""
+        if state == "speaking":
+            self.status_subtitle.setText("🔊 F3NIX hablando...")
+            self.status_subtitle.setStyleSheet("color: #00E5FF; font-size: 12px; font-weight: 600;")
+            self.call_avatar.set_call_state("speaking")
+        elif state == "thinking":
+            self.status_subtitle.setText("⚡ Pensando respuesta...")
+            self.status_subtitle.setStyleSheet("color: #FFB703; font-size: 12px; font-weight: 600;")
+            self.call_avatar.set_call_state("thinking")
+        else:
+            if not self.is_muted:
+                self.status_subtitle.setText("Conectado • Escuchándote...")
+                self.status_subtitle.setStyleSheet("color: #10B981; font-size: 12px; font-weight: 600;")
+            self.call_avatar.set_call_state("listening")
 
     def _update_call_timer(self):
         elapsed = int(time.time() - self.call_start_time)
@@ -568,25 +632,23 @@ class F3nixCallDialog(QDialog):
 
     # ------------------ EVENTOS DE DIÁLOGO Y CONVERSACIÓN ------------------
     def update_user_speech(self, text: str):
-        """Muestra lo que dijo el usuario."""
-        if text.strip():
-            self.user_bubble.setText(f"Tú: \"{text.strip()}\"")
-            self.status_subtitle.setText("Pensando respuesta...")
-            self.status_subtitle.setStyleSheet("color: #FFB703; font-size: 12px; font-weight: 600;")
-            self.call_avatar.set_call_state("thinking")
+        """Muestra lo que dijo el usuario y lo registra para el Acta de Llamada."""
+        clean = (text or "").strip()
+        if clean:
+            self.set_manual_recording_visual(False)
+            self.call_history.append({"role": "user", "text": clean})
+            self.user_bubble.setText(f"Tú: \"{clean}\"")
+            self.apply_call_state("thinking")
 
     def update_assistant_speech(self, text: str, is_final: bool = False):
-        """Muestra lo que responde F3NIX."""
-        if text.strip():
-            self.assistant_bubble.setText(f"F3NIX: \"{text.strip()}\"")
-            if not is_final:
-                self.status_subtitle.setText("F3NIX hablando...")
-                self.status_subtitle.setStyleSheet("color: #00E5FF; font-size: 12px; font-weight: 600;")
-                self.call_avatar.set_call_state("speaking")
+        """Muestra lo que responde F3NIX y registra respuestas definitivas para el Acta."""
+        clean = (text or "").strip()
+        if clean:
+            self.assistant_bubble.setText(f"F3NIX: \"{clean}\"")
+            if is_final:
+                self.call_history.append({"role": "assistant", "text": clean})
             else:
-                self.status_subtitle.setText("Conectado • Escuchándote...")
-                self.status_subtitle.setStyleSheet("color: #10B981; font-size: 12px; font-weight: 600;")
-                self.call_avatar.set_call_state("listening")
+                self.apply_call_state("speaking")
 
     def submit_quick_prompt(self, prompt: str):
         """Ejecuta una Quick Pill como si el usuario la hubiera hablado."""

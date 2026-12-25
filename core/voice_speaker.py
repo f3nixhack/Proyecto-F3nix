@@ -14,8 +14,10 @@ import pygame
 logger = logging.getLogger(__name__)
 
 AVAILABLE_VOICES = {
-    "es-ES-AlvaroNeural": "Álvaro (España - Masculino)",
+    "es-AR-TomasNeural": "Tomás (Argentina - Masculino)",
+    "es-AR-ElenaNeural": "Elena (Argentina - Femenino)",
     "es-MX-JorgeNeural": "Jorge (México - Masculino)",
+    "es-ES-AlvaroNeural": "Álvaro (España - Masculino)",
     "es-ES-ElviraNeural": "Elvira (España - Femenino)",
     "es-MX-DaliaNeural": "Dalia (México - Femenino)"
 }
@@ -23,17 +25,72 @@ AVAILABLE_VOICES = {
 class VoiceSpeaker:
     """
     Motor de síntesis de voz (TTS) ultranatural en español usando edge-tts
-    y reproducción oculta de bajo impacto mediante pygame.mixer.
+    y reproducción oculta mediante pygame.mixer, con fallback automático 100% offline
+    usando Windows SAPI5 (Sabina / Helena) si no hay conexión o en Modo Solo Local.
     """
-    def __init__(self, voice: str = "es-MX-JorgeNeural", rate: str = "+18%"):
+    def __init__(self, voice: str = "es-MX-JorgeNeural", rate: str = "+18%", offline_only: bool = False):
         self.voice = voice
         self.rate = rate
+        self.offline_only = bool(offline_only)
         self.is_speaking = False
         self._stop_requested = False
         self._lock = threading.Lock()
         self.on_speech_started: Optional[Callable[[str], None]] = None
         self.on_speech_finished: Optional[Callable[[], None]] = None
         self._init_mixer()
+
+    def set_offline_only(self, enabled: bool):
+        """Activa o desactiva síntesis 100% offline (Windows SAPI5)."""
+        self.offline_only = bool(enabled)
+        logger.info(f"VoiceSpeaker: Modo Offline SAPI5 {'ACTIVADO' if self.offline_only else 'DESACTIVADO (Edge-TTS + Fallback SAPI5)'}")
+
+    def _speak_sapi5(self, clean_text: str) -> bool:
+        """
+        Síntesis de voz 100% local/offline mediante Windows SAPI5 (COM).
+        Soporta cancelación instantánea via self._stop_requested.
+        """
+        if not clean_text or self._stop_requested:
+            return False
+        com_initialized = False
+        try:
+            import pythoncom
+            pythoncom.CoInitialize()
+            com_initialized = True
+        except Exception:
+            pass
+        try:
+            import win32com.client
+            sp = win32com.client.Dispatch("SAPI.SpVoice")
+            # Seleccionar automáticamente una voz en español si está instalada (Sabina / Helena)
+            try:
+                voices = sp.GetVoices()
+                for i in range(voices.Count):
+                    v = voices.Item(i)
+                    desc = str(v.GetDescription()).lower()
+                    if "spanish" in desc or "español" in desc or "sabina" in desc or "helena" in desc:
+                        sp.Voice = v
+                        break
+            except Exception:
+                pass
+            sp.Rate = 2  # Ritmo conversacional ágil
+            # SVSFlagsAsync = 1 para poder interrumpir limpiamente si se pulsa Esc / stop()
+            sp.Speak(clean_text, 1)
+            while not sp.WaitUntilDone(60):
+                if self._stop_requested:
+                    # SVSFPurgeBeforeSpeak = 2 | SVSFlagsAsync = 1
+                    sp.Speak("", 3)
+                    break
+            return True
+        except Exception as e:
+            logger.error(f"Error en fallback de voz offline Windows SAPI5: {e}")
+            return False
+        finally:
+            if com_initialized:
+                try:
+                    import pythoncom
+                    pythoncom.CoUninitialize()
+                except Exception:
+                    pass
 
     @property
     def current_voice(self) -> str:
@@ -136,10 +193,18 @@ class VoiceSpeaker:
             temp_audio_file.close()
 
             try:
-                # Generar archivo de audio con edge-tts usando la voz asignada
-                asyncio.run(self._generate_audio_file(clean, temp_path, voice=voice))
+                used_offline = False
+                if self.offline_only:
+                    used_offline = self._speak_sapi5(clean)
+                else:
+                    try:
+                        # Generar archivo de audio con edge-tts usando la voz asignada
+                        asyncio.run(self._generate_audio_file(clean, temp_path, voice=voice))
+                    except Exception as edge_err:
+                        logger.warning(f"Edge-TTS falló ({edge_err}); usando fallback offline Windows SAPI5.")
+                        used_offline = self._speak_sapi5(clean)
 
-                if self._stop_requested:
+                if self._stop_requested or used_offline:
                     return
 
                 # Reproducir usando pygame
@@ -225,20 +290,25 @@ class VoiceSpeaker:
                             except Exception:
                                 pass
 
+                        if self.offline_only:
+                            audio_queue.put(("sapi", clean))
+                            continue
+
                         temp_audio = tempfile.NamedTemporaryFile(delete=False, suffix=".mp3")
                         temp_path = temp_audio.name
                         temp_audio.close()
 
                         try:
                             asyncio.run(self._generate_audio_file(clean, temp_path))
-                            audio_queue.put(temp_path)
+                            audio_queue.put(("file", temp_path))
                         except Exception as ex:
-                            logger.error(f"Error generando audio en stream: {ex}")
+                            logger.warning(f"Edge-TTS stream falló ({ex}); usando fallback SAPI5 offline.")
                             if os.path.exists(temp_path):
                                 try:
                                     os.remove(temp_path)
                                 except Exception:
                                     pass
+                            audio_queue.put(("sapi", clean))
                 finally:
                     audio_queue.put(None)  # Centinela de fin
 
@@ -252,10 +322,12 @@ class VoiceSpeaker:
                     if item is None:
                         break  # Fin del stream
 
+                    kind, payload_val = item if isinstance(item, tuple) else ("file", item)
+
                     if self._stop_requested:
-                        if os.path.exists(item):
+                        if kind == "file" and os.path.exists(payload_val):
                             try:
-                                os.remove(item)
+                                os.remove(payload_val)
                             except Exception:
                                 pass
                         break
@@ -267,8 +339,12 @@ class VoiceSpeaker:
                         except Exception as e:
                             logger.error(f"Error en callback on_start: {e}")
 
+                    if kind == "sapi":
+                        self._speak_sapi5(payload_val)
+                        continue
+
                     try:
-                        pygame.mixer.music.load(item)
+                        pygame.mixer.music.load(payload_val)
                         pygame.mixer.music.play()
 
                         while pygame.mixer.music.get_busy() and not self._stop_requested:
@@ -283,9 +359,9 @@ class VoiceSpeaker:
                             pygame.mixer.music.unload()
                         except Exception:
                             pass
-                        if os.path.exists(item):
+                        if os.path.exists(payload_val):
                             try:
-                                os.remove(item)
+                                os.remove(payload_val)
                             except Exception:
                                 pass
 
@@ -295,8 +371,10 @@ class VoiceSpeaker:
                 while not audio_queue.empty():
                     try:
                         residual = audio_queue.get_nowait()
-                        if residual and os.path.exists(residual):
-                            os.remove(residual)
+                        if residual:
+                            r_kind, r_val = residual if isinstance(residual, tuple) else ("file", residual)
+                            if r_kind == "file" and r_val and os.path.exists(r_val):
+                                os.remove(r_val)
                     except Exception:
                         pass
 

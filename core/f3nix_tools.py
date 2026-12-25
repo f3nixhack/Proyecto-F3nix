@@ -228,14 +228,57 @@ class F3nixTools:
 
     @staticmethod
     def type_into_active_window(text: str):
-        """Escribe directamente donde esté parpadeando el cursor."""
+        """Escribe o pega directamente donde esté parpadeando el cursor preservando acentos y ñ."""
+        return F3nixTools.paste_into_active_window(text)
+
+    @staticmethod
+    def paste_into_active_window(text: str) -> bool:
+        """
+        Pega texto Unicode instantáneamente (acentos, ñ, ¿¡, saltos de línea) en el cursor activo
+        usando el portapapeles de Windows y restaurando el contenido previo del usuario.
+        """
+        if not text:
+            return False
+        prev_clip = None
+        used_win32 = False
         try:
-            # Breve pausa para asegurar foco en la ventana destino
-            time.sleep(0.3)
-            keyboard.write(text, delay=0.01)
+            import win32clipboard
+            import win32con
+            win32clipboard.OpenClipboard()
+            try:
+                if win32clipboard.IsClipboardFormatAvailable(win32con.CF_UNICODETEXT):
+                    prev_clip = win32clipboard.GetClipboardData(win32con.CF_UNICODETEXT)
+            except Exception:
+                prev_clip = None
+            win32clipboard.EmptyClipboard()
+            win32clipboard.SetClipboardData(win32con.CF_UNICODETEXT, text)
+            win32clipboard.CloseClipboard()
+            used_win32 = True
+
+            time.sleep(0.08)
+            keyboard.send("ctrl+v")
+            time.sleep(0.15)
+
+            # Restaurar portapapeles original del usuario
+            if prev_clip is not None:
+                try:
+                    win32clipboard.OpenClipboard()
+                    win32clipboard.EmptyClipboard()
+                    win32clipboard.SetClipboardData(win32con.CF_UNICODETEXT, prev_clip)
+                    win32clipboard.CloseClipboard()
+                except Exception:
+                    pass
             return True
         except Exception as e:
-            logger.error(f"Error escribiendo en ventana activa: {e}")
+            if not used_win32:
+                try:
+                    time.sleep(0.2)
+                    keyboard.write(text, delay=0.008)
+                    return True
+                except Exception as e2:
+                    logger.error(f"Error escribiendo en ventana activa: {e2}")
+                    return False
+            logger.error(f"Error pegando en ventana activa: {e}")
             return False
 
     @staticmethod
